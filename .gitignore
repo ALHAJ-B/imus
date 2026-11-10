@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+eggs/
+*.egg
+.eggs/
+
+# Virtual environments
+venv/
+env/
+.venv/
+.env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data (large files should not be committed)
+data/
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.parquet
+
+# Model artifacts
+models/
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.bin
+
+# Experiment outputs (track selectively)
+experiments/*/results/
+experiments/*/outputs/
+
+# Logs
+logs/
+*.log
+wandb/
+mlruns/
+
+# Environment
+.env
+.env.local
