@@ -1,0 +1,40 @@
+{
+  "fixture": "basic.c",
+  "entities": [
+    {
+      "name": "translation_unit",
+      "type": "IR_TYPE_TRANSLATION_UNIT",
+      "parent": null
+    },
+    {
+      "name": "global_count",
+      "type": "IR_TYPE_GLOBAL_VARIABLE",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "add",
+      "type": "IR_TYPE_FUNCTION_DEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "a",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "add"
+    },
+    {
+      "name": "b",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "add"
+    },
+    {
+      "name": "result",
+      "type": "IR_TYPE_VARIABLE",
+      "parent": "add"
+    },
+    {
+      "name": "reset",
+      "type": "IR_TYPE_FUNCTION_DEF",
+      "parent": "translation_unit"
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "fixture": "control_flow.c",
+  "entities": [
+    {
+      "name": "translation_unit",
+      "type": "IR_TYPE_TRANSLATION_UNIT",
+      "parent": null
+    },
+    {
+      "name": "classify_and_accumulate",
+      "type": "IR_TYPE_FUNCTION_DEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "values",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "classify_and_accumulate"
+    },
+    {
+      "name": "length",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "classify_and_accumulate"
+    },
+    {
+      "name": "threshold",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "classify_and_accumulate"
+    },
+    {
+      "name": "total",
+      "type": "IR_TYPE_VARIABLE",
+      "parent": "classify_and_accumulate"
+    },
+    {
+      "name": null,
+      "type": "IR_TYPE_LOOP_STMT",
+      "parent": "classify_and_accumulate"
+    },
+    {
+      "name": "i",
+      "type": "IR_TYPE_VARIABLE",
+      "parent": "IR_TYPE_LOOP_STMT"
+    },
+    {
+      "name": "current",
+      "type": "IR_TYPE_VARIABLE",
+      "parent": "IR_TYPE_LOOP_STMT"
+    },
+    {
+      "name": null,
+      "type": "IR_TYPE_IF_STMT",
+      "parent": "IR_TYPE_LOOP_STMT"
+    }
+  ]
+}

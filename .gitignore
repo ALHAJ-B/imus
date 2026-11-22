@@ -30,6 +30,13 @@ env/
 .DS_Store
 Thumbs.db
 
+# C / C++ Build Artifacts
+build/
+*.o
+*.a
+*.dylib
+*.dSYM/
+
 # Data (large files should not be committed)
 data/
 *.h5

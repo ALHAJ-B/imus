@@ -1,0 +1,95 @@
+{
+  "fixture": "structures.c",
+  "entities": [
+    {
+      "name": "translation_unit",
+      "type": "IR_TYPE_TRANSLATION_UNIT",
+      "parent": null
+    },
+    {
+      "name": "uint32_t",
+      "type": "IR_TYPE_TYPEDEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "LogLevel",
+      "type": "IR_TYPE_ENUM_DEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "LOG_DEBUG",
+      "type": "IR_TYPE_ENUM_MEMBER",
+      "parent": "LogLevel"
+    },
+    {
+      "name": "LOG_INFO",
+      "type": "IR_TYPE_ENUM_MEMBER",
+      "parent": "LogLevel"
+    },
+    {
+      "name": "LOG_ERROR",
+      "type": "IR_TYPE_ENUM_MEMBER",
+      "parent": "LogLevel"
+    },
+    {
+      "name": "Point",
+      "type": "IR_TYPE_STRUCT_DEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "x",
+      "type": "IR_TYPE_FIELD",
+      "parent": "Point"
+    },
+    {
+      "name": "y",
+      "type": "IR_TYPE_FIELD",
+      "parent": "Point"
+    },
+    {
+      "name": "Node",
+      "type": "IR_TYPE_STRUCT_DEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "id",
+      "type": "IR_TYPE_FIELD",
+      "parent": "Node"
+    },
+    {
+      "name": "location",
+      "type": "IR_TYPE_FIELD",
+      "parent": "Node"
+    },
+    {
+      "name": "next",
+      "type": "IR_TYPE_FIELD",
+      "parent": "Node"
+    },
+    {
+      "name": "Node",
+      "type": "IR_TYPE_TYPEDEF",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "create_node",
+      "type": "IR_TYPE_FUNCTION_DECL",
+      "parent": "translation_unit"
+    },
+    {
+      "name": "id",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "create_node"
+    },
+    {
+      "name": "x",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "create_node"
+    },
+    {
+      "name": "y",
+      "type": "IR_TYPE_PARAMETER",
+      "parent": "create_node"
+    }
+  ]
+}
