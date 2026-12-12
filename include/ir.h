@@ -4,8 +4,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "ir_base.h"
 #include "ir_types.h"
 #include "ir_entity.h"
+#include "type_node.h"
 
 typedef struct IR IR;
 
@@ -39,7 +41,21 @@ EntityID ir_get_first_child(const IR* ir, EntityID parent_id);
 EntityID ir_get_next_sibling(const IR* ir, EntityID entity_id);
 int ir_set_parent(IR* ir, EntityID child_id, EntityID parent_id);
 
+/* IR edge resolution */
+EntityID resolve_definition(const IR* ir, const IREntity* entity);
+int ir_add_edge(IR* ir, const IREdge* edge);
+int ir_remove_edge(IR* ir, EntityID source_id, EdgeID edge_id);
+int ir_find_edge(const IR* ir, EntityID source_id, EdgeID edge_id, size_t* out_index);
 /* Lookup helpers */
 EntityID ir_find_entity_by_name(const IR* ir, const char* name, EntityID scope_id);
 
+/* Type table owned by this IR; TypeIDs remain valid until ir_destroy(). */
+TypeTable* ir_get_type_table(IR* ir);
+const TypeTable* ir_get_type_table_const(const IR* ir);
+int ir_set_entity_type_id(IR* ir, EntityID entity_id, TypeID type_id);
+
+/* Frontend semantic enrichment setters (0 / *_INVALID values are rejected) */
+int ir_set_entity_linkage(IR* ir, EntityID entity_id, IRLinkage linkage);
+int ir_set_entity_storage_class(IR* ir, EntityID entity_id, IRStorageClass storage_class);
+int ir_set_entity_storage_duration(IR* ir, EntityID entity_id, IRStorageDuration storage_duration);
 #endif /* IR_H */

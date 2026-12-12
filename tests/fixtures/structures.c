@@ -17,4 +17,11 @@ typedef struct Node {
     struct Node *next;
 } Node;
 
+typedef struct {
+    int value;
+} AnonymousRecord;
+
 Node *create_node(uint32_t id, int x, int y);
+
+int *pointer_array[3];
+int (*array_pointer)[3];

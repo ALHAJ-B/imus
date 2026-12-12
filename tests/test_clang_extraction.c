@@ -1,0 +1,328 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <string.h>
+
+#include "ir.h"
+#include "frontend.h"
+
+static const char* ir_type_to_str(IRType type) {
+    switch (type) {
+        case IR_TYPE_TRANSLATION_UNIT: return "TRANSLATION_UNIT";
+        case IR_TYPE_FUNCTION_DEF:     return "FUNCTION_DEF";
+        case IR_TYPE_FUNCTION_DECL:    return "FUNCTION_DECL";
+        case IR_TYPE_GLOBAL_VARIABLE:  return "GLOBAL_VARIABLE";
+        case IR_TYPE_VARIABLE:         return "VARIABLE";
+        case IR_TYPE_PARAMETER:        return "PARAMETER";
+        case IR_TYPE_STRUCT_DEF:       return "STRUCT_DEF";
+        case IR_TYPE_FIELD:            return "FIELD";
+        case IR_TYPE_TYPEDEF:          return "TYPEDEF";
+        case IR_TYPE_ENUM_DEF:         return "ENUM_DEF";
+        case IR_TYPE_ENUM_MEMBER:      return "ENUM_MEMBER";
+        case IR_TYPE_LOOP_STMT:        return "LOOP_STMT";
+        case IR_TYPE_IF_STMT:          return "IF_STMT";
+        case IR_TYPE_CALL_EXPR:        return "CALL_EXPR";
+        default:                       return "UNKNOWN";
+    }
+}
+
+static void print_entity_tree(const IR* ir, EntityID entity_id, int depth) {
+    const IREntity* e = ir_get_entity_const(ir, entity_id);
+    if (e == NULL) return;
+
+    for (int i = 0; i < depth; i++) {
+        printf("  ");
+    }
+
+    printf("├── [%s] name: '%s' (id: %llu, parent: %llu, bytes: [%llu, %llu))\n",
+           ir_type_to_str(e->type),
+           e->name ? e->name : "<anonymous>",
+           (unsigned long long)e->id,
+           (unsigned long long)e->parent_id,
+           (unsigned long long)e->source_range.start_byte,
+           (unsigned long long)e->source_range.end_byte);
+
+    /* Recursively print children via LCRS */
+    EntityID child_id = ir_get_first_child(ir, entity_id);
+    while (child_id != IR_INVALID_ID) {
+        print_entity_tree(ir, child_id, depth + 1);
+        child_id = ir_get_next_sibling(ir, child_id);
+    }
+}
+
+static EntityID find_entity_of_type(const IR* ir, const char* name, IRType type) {
+    for (EntityID id = 1; id <= ir_entity_count(ir); id++) {
+        const IREntity* entity = ir_get_entity_const(ir, id);
+        if (entity != NULL && entity->type == type && entity->name != NULL &&
+            strcmp(entity->name, name) == 0) {
+            return id;
+        }
+    }
+    return IR_INVALID_ID;
+}
+
+static void assert_builtin_type(const IR* ir, TypeID type_id, BuiltinKind builtin) {
+    const TypeNode* type = type_table_get(ir_get_type_table_const(ir), type_id);
+    assert(type != NULL);
+    assert(type->kind == TYPE_BUILTIN);
+    assert(type->as.builtin == builtin);
+}
+
+int main(int argc, char** argv) {
+    const char* fixture_path = (argc > 1) ? argv[1] : "tests/fixtures/basic.c";
+    printf("Testing Clang extraction on fixture: %s\n", fixture_path);
+
+    IR* ir = ir_create();
+    assert(ir != NULL);
+
+    FileID file_id = ir_register_file(ir, fixture_path);
+    assert(file_id != IR_INVALID_FILE_ID);
+
+    int res = parse_c_clang(ir, file_id, fixture_path, NULL, 0);
+    if (res != 0) {
+        fprintf(stderr, "parse_c_clang failed with error code %d\n", res);
+        ir_destroy(ir);
+        return 1;
+    }
+
+    printf("\nExtracted Entity Tree:\n");
+    print_entity_tree(ir, 1, 0);
+
+    /* Assertions for basic.c */
+    if (strstr(fixture_path, "basic.c") != NULL) {
+        printf("\nRunning assertions for basic.c...\n");
+        EntityID tu_id = 1;
+
+        EntityID glob = ir_find_entity_by_name(ir, "global_count", tu_id);
+        assert(glob != IR_INVALID_ID);
+        assert(ir_get_entity(ir, glob)->type == IR_TYPE_GLOBAL_VARIABLE);
+        assert(ir_get_entity(ir, glob)->linkage == IR_LINKAGE_EXTERNAL);
+        assert(ir_get_entity(ir, glob)->storage_class == IR_STORAGE_NONE);
+        assert(ir_get_entity(ir, glob)->storage_duration == IR_DURATION_STATIC);
+        assert_builtin_type(ir, ir_get_entity(ir, glob)->type_id, BUILTIN_INT);
+
+        EntityID add_fn = ir_find_entity_by_name(ir, "add", tu_id);
+        assert(add_fn != IR_INVALID_ID);
+        assert(ir_get_entity(ir, add_fn)->type == IR_TYPE_FUNCTION_DEF);
+        assert(ir_get_entity(ir, add_fn)->linkage == IR_LINKAGE_EXTERNAL);
+        assert(ir_get_entity(ir, add_fn)->storage_class == IR_STORAGE_NONE);
+        assert(ir_get_entity(ir, add_fn)->storage_duration == IR_DURATION_NONE);
+
+        EntityID param_a = ir_find_entity_by_name(ir, "a", add_fn);
+        assert(param_a != IR_INVALID_ID);
+        assert(ir_get_entity(ir, param_a)->type == IR_TYPE_PARAMETER);
+        assert(ir_get_entity(ir, param_a)->linkage == IR_LINKAGE_NONE);
+        assert(ir_get_entity(ir, param_a)->storage_duration == IR_DURATION_AUTOMATIC);
+        assert_builtin_type(ir, ir_get_entity(ir, param_a)->type_id, BUILTIN_INT);
+
+        EntityID param_b = ir_find_entity_by_name(ir, "b", add_fn);
+        assert(param_b != IR_INVALID_ID);
+        assert(ir_get_entity(ir, param_b)->type == IR_TYPE_PARAMETER);
+        assert_builtin_type(ir, ir_get_entity(ir, param_b)->type_id, BUILTIN_INT);
+
+        EntityID res_var = ir_find_entity_by_name(ir, "result", add_fn);
+        assert(res_var != IR_INVALID_ID);
+        assert(ir_get_entity(ir, res_var)->type == IR_TYPE_VARIABLE);
+        assert(ir_get_entity(ir, res_var)->linkage == IR_LINKAGE_NONE);
+        assert(ir_get_entity(ir, res_var)->storage_duration == IR_DURATION_AUTOMATIC);
+        assert_builtin_type(ir, ir_get_entity(ir, res_var)->type_id, BUILTIN_INT);
+
+        const TypeNode* add_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, add_fn)->type_id
+        );
+        assert(add_type != NULL && add_type->kind == TYPE_FUNCTION);
+        assert(add_type->as.function_info.param_count == 2);
+        assert_builtin_type(ir, add_type->as.function_info.return_type, BUILTIN_INT);
+        assert_builtin_type(ir, add_type->as.function_info.params[0], BUILTIN_INT);
+        assert_builtin_type(ir, add_type->as.function_info.params[1], BUILTIN_INT);
+
+        EntityID reset_fn = ir_find_entity_by_name(ir, "reset", tu_id);
+        assert(reset_fn != IR_INVALID_ID);
+        assert(ir_get_entity(ir, reset_fn)->type == IR_TYPE_FUNCTION_DEF);
+        const TypeNode* reset_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, reset_fn)->type_id
+        );
+        assert(reset_type != NULL && reset_type->kind == TYPE_FUNCTION);
+        assert(reset_type->as.function_info.param_count == 0);
+        assert_builtin_type(ir, reset_type->as.function_info.return_type, BUILTIN_VOID);
+
+        printf("All basic.c assertions passed!\n");
+    }
+
+    if (strstr(fixture_path, "structures.c") != NULL) {
+        EntityID alias_id = find_entity_of_type(ir, "uint32_t", IR_TYPE_TYPEDEF);
+        EntityID node_alias_id = find_entity_of_type(ir, "Node", IR_TYPE_TYPEDEF);
+        EntityID node_record_id = find_entity_of_type(ir, "Node", IR_TYPE_STRUCT_DEF);
+        EntityID point_id = find_entity_of_type(ir, "Point", IR_TYPE_STRUCT_DEF);
+        EntityID anonymous_alias_id = find_entity_of_type(
+            ir,
+            "AnonymousRecord",
+            IR_TYPE_TYPEDEF
+        );
+        assert(alias_id != IR_INVALID_ID);
+        assert(node_alias_id != IR_INVALID_ID);
+        assert(node_record_id != IR_INVALID_ID);
+        assert(point_id != IR_INVALID_ID);
+        assert(anonymous_alias_id != IR_INVALID_ID);
+
+        const TypeNode* alias_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, alias_id)->type_id
+        );
+        assert(alias_type != NULL && alias_type->kind == TYPE_TYPEDEF);
+        assert_builtin_type(ir, alias_type->as.typedef_info.aliased_type, BUILTIN_UNSIGNED_INT);
+        assert(type_table_get_canonical(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, alias_id)->type_id
+        ) == alias_type->as.typedef_info.aliased_type);
+
+        const TypeNode* node_alias_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, node_alias_id)->type_id
+        );
+        assert(node_alias_type != NULL && node_alias_type->kind == TYPE_TYPEDEF);
+        const TypeNode* node_record_type = type_table_get(
+            ir_get_type_table_const(ir),
+            node_alias_type->as.typedef_info.aliased_type
+        );
+        assert(node_record_type != NULL && node_record_type->kind == TYPE_RECORD);
+        assert(node_record_type->as.symbol_id == node_record_id);
+
+        const TypeNode* anonymous_alias_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, anonymous_alias_id)->type_id
+        );
+        assert(anonymous_alias_type != NULL && anonymous_alias_type->kind == TYPE_TYPEDEF);
+        const TypeNode* anonymous_record_type = type_table_get(
+            ir_get_type_table_const(ir),
+            anonymous_alias_type->as.typedef_info.aliased_type
+        );
+        assert(anonymous_record_type != NULL && anonymous_record_type->kind == TYPE_RECORD);
+        const IREntity* anonymous_record = ir_get_entity_const(
+            ir,
+            (EntityID)anonymous_record_type->as.symbol_id
+        );
+        assert(anonymous_record != NULL && anonymous_record->type == IR_TYPE_STRUCT_DEF);
+
+        EntityID id_field = find_entity_of_type(ir, "id", IR_TYPE_FIELD);
+        assert(id_field != IR_INVALID_ID);
+        assert(ir_get_entity(ir, id_field)->type_id == ir_get_entity(ir, alias_id)->type_id);
+
+        EntityID create_node = find_entity_of_type(ir, "create_node", IR_TYPE_FUNCTION_DECL);
+        assert(create_node != IR_INVALID_ID);
+        const TypeNode* create_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, create_node)->type_id
+        );
+        assert(create_type != NULL && create_type->kind == TYPE_FUNCTION);
+        assert(create_type->as.function_info.param_count == 3);
+        const TypeNode* return_type = type_table_get(
+            ir_get_type_table_const(ir),
+            create_type->as.function_info.return_type
+        );
+        assert(return_type != NULL && return_type->kind == TYPE_POINTER);
+        assert(return_type->as.inner_type == ir_get_entity(ir, node_alias_id)->type_id);
+        assert(create_type->as.function_info.params[0] == ir_get_entity(ir, alias_id)->type_id);
+        assert_builtin_type(ir, create_type->as.function_info.params[1], BUILTIN_INT);
+        assert_builtin_type(ir, create_type->as.function_info.params[2], BUILTIN_INT);
+
+        EntityID pointer_array_id = find_entity_of_type(
+            ir,
+            "pointer_array",
+            IR_TYPE_GLOBAL_VARIABLE
+        );
+        EntityID array_pointer_id = find_entity_of_type(
+            ir,
+            "array_pointer",
+            IR_TYPE_GLOBAL_VARIABLE
+        );
+        assert(pointer_array_id != IR_INVALID_ID);
+        assert(array_pointer_id != IR_INVALID_ID);
+        const TypeNode* pointer_array_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, pointer_array_id)->type_id
+        );
+        assert(pointer_array_type != NULL && pointer_array_type->kind == TYPE_ARRAY);
+        assert(pointer_array_type->as.array.size == 3);
+        const TypeNode* array_element_type = type_table_get(
+            ir_get_type_table_const(ir),
+            pointer_array_type->as.array.elem
+        );
+        assert(array_element_type != NULL && array_element_type->kind == TYPE_POINTER);
+        assert_builtin_type(ir, array_element_type->as.inner_type, BUILTIN_INT);
+
+        const TypeNode* array_pointer_type = type_table_get(
+            ir_get_type_table_const(ir),
+            ir_get_entity(ir, array_pointer_id)->type_id
+        );
+        assert(array_pointer_type != NULL && array_pointer_type->kind == TYPE_POINTER);
+        const TypeNode* pointed_array_type = type_table_get(
+            ir_get_type_table_const(ir),
+            array_pointer_type->as.inner_type
+        );
+        assert(pointed_array_type != NULL && pointed_array_type->kind == TYPE_ARRAY);
+        assert(pointed_array_type->as.array.size == 3);
+        assert_builtin_type(ir, pointed_array_type->as.array.elem, BUILTIN_INT);
+        assert(ir_get_entity(ir, alias_id)->linkage == IR_LINKAGE_NONE);
+        assert(ir_get_entity(ir, alias_id)->storage_class == IR_STORAGE_TYPEDEF);
+        assert(ir_get_entity(ir, create_node)->linkage == IR_LINKAGE_EXTERNAL);
+
+        /* Verify cross-file typedef/union extraction, static linkage, and call-site extraction */
+        IR* call_ir = ir_create();
+        assert(call_ir != NULL);
+        FileID api_fid = ir_register_file(call_ir, "tests/fixtures/multifile_calls/include/api.h");
+        FileID main_fid = ir_register_file(call_ir, "tests/fixtures/multifile_calls/src/main.c");
+        assert(parse_c_clang(call_ir, api_fid, "tests/fixtures/multifile_calls/include/api.h", NULL, 0) == 0);
+        assert(parse_c_clang(call_ir, main_fid, "tests/fixtures/multifile_calls/src/main.c", NULL, 0) == 0);
+
+        EntityID payload_td = find_entity_of_type(call_ir, "Payload", IR_TYPE_TYPEDEF);
+        assert(payload_td != IR_INVALID_ID);
+        const TypeNode* payload_node = type_table_get(
+            ir_get_type_table_const(call_ir),
+            ir_get_entity(call_ir, payload_td)->type_id
+        );
+        assert(payload_node != NULL && payload_node->kind == TYPE_TYPEDEF);
+        const TypeNode* payload_rec = type_table_get(
+            ir_get_type_table_const(call_ir),
+            payload_node->as.typedef_info.aliased_type
+        );
+        assert(payload_rec != NULL && payload_rec->kind == TYPE_RECORD);
+        assert(ir_get_entity(call_ir, (EntityID)payload_rec->as.symbol_id)->type == IR_TYPE_UNION_DEF);
+
+        EntityID helper_def = find_entity_of_type(call_ir, "helper", IR_TYPE_FUNCTION_DEF);
+        assert(helper_def != IR_INVALID_ID);
+        assert(ir_get_entity(call_ir, helper_def)->linkage == IR_LINKAGE_INTERNAL);
+        assert(ir_get_entity(call_ir, helper_def)->storage_class == IR_STORAGE_STATIC);
+
+        size_t compute_calls = 0;
+        size_t helper_calls = 0;
+        size_t audit_calls = 0;
+        size_t indirect_calls = 0;
+        uint64_t first_compute_byte = 0;
+        for (EntityID id = 1; id <= ir_entity_count(call_ir); id++) {
+            const IREntity* e = ir_get_entity_const(call_ir, id);
+            if (e == NULL || e->type != IR_TYPE_CALL_EXPR) continue;
+            if (e->name == NULL) {
+                indirect_calls++;
+            } else if (strcmp(e->name, "compute_work") == 0) {
+                if (compute_calls == 0) first_compute_byte = e->source_range.start_byte;
+                else assert(e->source_range.start_byte > first_compute_byte);
+                compute_calls++;
+            } else if (strcmp(e->name, "helper") == 0) {
+                helper_calls++;
+            } else if (strcmp(e->name, "external_audit_log") == 0) {
+                audit_calls++;
+            }
+        }
+        assert(compute_calls == 2);
+        assert(helper_calls == 1);
+        assert(audit_calls == 1);
+        assert(indirect_calls == 1);
+        ir_destroy(call_ir);
+    }
+
+    ir_destroy(ir);
+    return 0;
+}

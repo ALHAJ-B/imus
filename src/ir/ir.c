@@ -1,5 +1,8 @@
 #include "../../include/ir.h"
+#include "../../include/type_node.h"
 
+#include <locale.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +28,9 @@ struct IR {
     IREntity* entities;         /* Contiguous array of all entities in the IR */
     size_t entity_count;        /* Number of active entities (EntityID = index + 1) */
     size_t entity_capacity;     /* Capacity of entities array */
+
+    /* Type table*/
+    TypeTable* types_table;
 };
 
 /* Initial allocation capacities */
@@ -126,6 +132,12 @@ IR* ir_create(void) {
         return NULL;
     }
 
+    ir->types_table = type_table_create();
+    if (ir->types_table == NULL) {
+        free(ir);
+        return NULL;
+    }
+
     return ir;
 }
 
@@ -159,10 +171,17 @@ void ir_destroy(IR* ir) {
                 ir_extension_set_destroy(entity->extensions);
                 entity->extensions = NULL;
             }
+            free(entity->relations.data);
+            entity->relations.data = NULL;
+            entity->relations.count = 0;
+            entity->relations.capacity = 0;
         }
         free(ir->entities);
         ir->entities = NULL;
     }
+
+    type_table_destroy(ir->types_table);
+    ir->types_table = NULL;
 
     free(ir);
 }
@@ -334,6 +353,16 @@ int ir_remove_entity(IR* ir, EntityID id) {
         ir_extension_set_destroy(entity->extensions);
         entity->extensions = NULL;
     }
+    if (entity->relations.data != NULL) {
+        free(entity->relations.data);
+        entity->relations.data = NULL;
+        entity->relations.count = 0;
+        entity->relations.capacity = 0;
+    }
+    free(entity->relations.data);
+    entity->relations.data = NULL;
+    entity->relations.count = 0;
+    entity->relations.capacity = 0;
 
     /*
      * Soft delete (tombstone):
@@ -342,6 +371,9 @@ int ir_remove_entity(IR* ir, EntityID id) {
      */
     entity->id = IR_INVALID_ID;
     entity->type = IR_TYPE_UNKNOWN;
+    entity->linkage = IR_LINKAGE_INVALID;
+    entity->storage_class = IR_STORAGE_INVALID;
+    entity->storage_duration = IR_DURATION_INVALID;
 
     return 0;
 }
@@ -435,4 +467,178 @@ EntityID ir_find_entity_by_name(const IR* ir, const char* name, EntityID scope_i
     }
 
     return IR_INVALID_ID;
+}
+
+// helper method for ccapacity
+static int ensure_edge_capacity(IREntity* entity){
+  if (entity == NULL) return -1;
+
+  if (entity->relations.count < entity->relations.capacity){
+    return 0;
+  }
+  size_t new_capacity;
+
+  if (entity->relations.capacity == 0){
+    new_capacity= 4;
+  } else{
+    new_capacity= entity->relations.capacity * 2;
+  }
+  IREdge* new_data= realloc(entity->relations.data, new_capacity * sizeof(IREdge));
+  if (new_data == NULL){
+    return -1;
+  }
+
+  entity->relations.data= new_data;
+  entity->relations.capacity= new_capacity;
+
+  return 0;
+}
+
+EntityID resolve_definition(const IR* ir, const IREntity* entity) {
+    if (ir == NULL || entity == NULL) {
+        return IR_INVALID_ID;
+    }
+
+    if (entity->definition_id != IR_INVALID_ID) {
+        if (ir_get_entity_const(ir, entity->definition_id) != NULL) {
+            return entity->definition_id;
+        }
+        return IR_INVALID_ID;
+    }
+
+    if (entity->type == IR_TYPE_FUNCTION_DEF ||
+        entity->type == IR_TYPE_STRUCT_DEF ||
+        entity->type == IR_TYPE_UNION_DEF ||
+        entity->type == IR_TYPE_ENUM_DEF) {
+        return entity->id;
+    }
+
+    return IR_INVALID_ID;
+}
+
+int ir_add_edge(IR* ir, const IREdge* edge) {
+    if (ir == NULL || ir->entity_count == 0) {
+        return -1;
+    }
+
+    if (edge == NULL ||
+        edge->id == IR_INVALID_EDGE_ID ||
+        edge->kind <= IR_EDGE_INVALID ||
+        edge->kind >= IR_EDGE_KIND_COUNT ||
+        edge->source_id == IR_INVALID_ID ||
+        edge->target_id == IR_INVALID_ID) {
+        return -1;
+    }
+
+    IREntity* source = ir_get_entity(ir, edge->source_id);
+    IREntity* target = ir_get_entity(ir, edge->target_id);
+    if (source == NULL || target == NULL) {
+        return -1;
+    }
+
+    if (ensure_edge_capacity(source) != 0) {
+        return -1;
+    }
+
+    source->relations.data[source->relations.count] = *edge;
+    source->relations.count++;
+
+    return 0;
+}
+
+int ir_find_edge(const IR* ir, EntityID source_id, EdgeID edge_id, size_t* out_index) {
+    if (ir == NULL ||
+        source_id == IR_INVALID_ID ||
+        edge_id == IR_INVALID_EDGE_ID ||
+        out_index == NULL) {
+        return -1;
+    }
+
+    const IREntity* source = ir_get_entity_const(ir, source_id);
+    if (source == NULL) {
+        return -1;
+    }
+
+    for (size_t j = 0; j < source->relations.count; j++) {
+        if (source->relations.data[j].id == edge_id) {
+            *out_index = j;
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+int ir_remove_edge(IR* ir, EntityID source_id, EdgeID edge_id) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    size_t index;
+    if (ir_find_edge(ir, source_id, edge_id, &index) != 0) {
+        return -1;
+    }
+
+    IREntity* source = ir_get_entity(ir, source_id);
+    if (source == NULL) {
+        return -1;
+    }
+
+    /* Shift remaining edges */
+    for (size_t i = index; i + 1 < source->relations.count; i++) {
+        source->relations.data[i] = source->relations.data[i + 1];
+    }
+
+    source->relations.count--;
+    return 0;
+}
+
+TypeTable* ir_get_type_table(IR* ir) {
+    return ir != NULL ? ir->types_table : NULL;
+}
+
+const TypeTable* ir_get_type_table_const(const IR* ir) {
+    return ir != NULL ? ir->types_table : NULL;
+}
+
+int ir_set_entity_type_id(IR* ir, EntityID entity_id, TypeID type_id) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    IREntity* entity = ir_get_entity(ir, entity_id);
+    if (entity == NULL) {
+        return -1;
+    }
+
+    if (type_id != TYPE_INVALID_ID && type_table_get(ir->types_table, type_id) == NULL) {
+        return -1;
+    }
+
+    entity->type_id = type_id;
+    return 0;
+}
+
+int ir_set_entity_linkage(IR* ir, EntityID entity_id, IRLinkage linkage) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    return ir_entity_set_linkage(ir_get_entity(ir, entity_id), linkage);
+}
+
+int ir_set_entity_storage_class(IR* ir, EntityID entity_id, IRStorageClass storage_class) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    return ir_entity_set_storage_class(ir_get_entity(ir, entity_id), storage_class);
+}
+
+int ir_set_entity_storage_duration(IR* ir, EntityID entity_id, IRStorageDuration storage_duration) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    return ir_entity_set_storage_duration(ir_get_entity(ir, entity_id), storage_duration);
 }

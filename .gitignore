@@ -36,6 +36,8 @@ build/
 *.a
 *.dylib
 *.dSYM/
+*.pch
+*.plist
 
 # Data (large files should not be committed)
 data/

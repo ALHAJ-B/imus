@@ -1,4 +1,4 @@
-#include "ir_entity.h"
+#include "../../include/ir_entity.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +10,7 @@
 
 /*
  * ============================================================================
- * Entity Initialization & Source Range Operations
+* Entity Initialization & Source Range Operations
  * ============================================================================
  */
 
@@ -32,8 +32,10 @@ void ir_entity_init(
     /* Assign primary identity fields */
     entity->id = id;
     entity->type = type;
+    entity->type_id = TYPE_INVALID_ID;
     entity->name = name;
     entity->parent_id = parent_id;
+    entity->definition_id = IR_INVALID_ID;
 
     /* Initialize tree pointers to sentinel value (IR_INVALID_ID == 0).
      * These will be linked when child entities are added to the IR container. */
@@ -52,8 +54,18 @@ void ir_entity_init(
     entity->provenance = provenance;
     entity->status = status;
 
+    /* Semantic linkage and storage metadata start unknown until enriched by a frontend */
+    entity->linkage = IR_LINKAGE_UNKNOWN;
+    entity->storage_class = IR_STORAGE_UNKNOWN;
+    entity->storage_duration = IR_DURATION_UNKNOWN;
+
     /* Extensions start empty until explicitly attached */
     entity->extensions = NULL;
+
+    /* Relation edges start empty until added via ir_add_edge */
+    entity->relations.data = NULL;
+    entity->relations.count = 0;
+    entity->relations.capacity = 0;
 }
 
 void ir_entity_set_source_range(IREntity* entity, SourceRange source_range) {
@@ -85,6 +97,107 @@ SourceRange ir_entity_get_source_range(const IREntity* entity) {
     }
 
     return entity->source_range;
+}
+
+/*
+ * ============================================================================
+ * Semantic Linkage & Storage Enrichment Operations
+ * ============================================================================
+ */
+
+static int is_valid_linkage(IRLinkage linkage) {
+    switch (linkage) {
+        case IR_LINKAGE_NONE:
+        case IR_LINKAGE_INTERNAL:
+        case IR_LINKAGE_EXTERNAL:
+        case IR_LINKAGE_UNKNOWN:
+            return 1;
+        case IR_LINKAGE_INVALID:
+        default:
+            return 0;
+    }
+}
+
+static int is_valid_storage_class(IRStorageClass storage_class) {
+    switch (storage_class) {
+        case IR_STORAGE_NONE:
+        case IR_STORAGE_AUTO:
+        case IR_STORAGE_REGISTER:
+        case IR_STORAGE_STATIC:
+        case IR_STORAGE_EXTERN:
+        case IR_STORAGE_TYPEDEF:
+        case IR_STORAGE_THREAD_LOCAL:
+        case IR_STORAGE_UNKNOWN:
+            return 1;
+        case IR_STORAGE_INVALID:
+        default:
+            return 0;
+    }
+}
+
+static int is_valid_storage_duration(IRStorageDuration storage_duration) {
+    switch (storage_duration) {
+        case IR_DURATION_NONE:
+        case IR_DURATION_AUTOMATIC:
+        case IR_DURATION_STATIC:
+        case IR_DURATION_THREAD:
+        case IR_DURATION_UNKNOWN:
+            return 1;
+        case IR_DURATION_INVALID:
+        default:
+            return 0;
+    }
+}
+
+int ir_entity_set_linkage(IREntity* entity, IRLinkage linkage) {
+    if (entity == NULL || !is_valid_linkage(linkage)) {
+        return -1;
+    }
+
+    entity->linkage = linkage;
+    return 0;
+}
+
+IRLinkage ir_entity_get_linkage(const IREntity* entity) {
+    if (entity == NULL) {
+        return IR_LINKAGE_INVALID;
+    }
+
+    return entity->linkage;
+}
+
+int ir_entity_set_storage_class(IREntity* entity, IRStorageClass storage_class) {
+    if (entity == NULL || !is_valid_storage_class(storage_class)) {
+        return -1;
+    }
+
+    entity->storage_class = storage_class;
+    return 0;
+}
+
+IRStorageClass ir_entity_get_storage_class(const IREntity* entity) {
+    if (entity == NULL) {
+        return IR_STORAGE_INVALID;
+    }
+
+    return entity->storage_class;
+}
+
+int ir_entity_set_storage_duration(IREntity* entity, IRStorageDuration storage_duration) {
+    if (entity == NULL || !is_valid_storage_duration(storage_duration)) {
+        return -1;
+    }
+
+    entity->storage_duration = storage_duration;
+    return 0;
+}
+
+IRStorageDuration ir_entity_get_storage_duration(const IREntity* entity) {
+    if (entity == NULL) {
+        return IR_DURATION_INVALID;
+    }
+
+    return entity->storage_duration;
 }
 
 /*

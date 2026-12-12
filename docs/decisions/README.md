@@ -32,4 +32,4 @@ What other options were evaluated and why were they rejected?
 
 ## Decision Log
 
-No decisions recorded yet. The project is in the research and design phase.
+- [ADR-001: Cross-File Type Identity, Linkage-Aware Reconciliation, and Post-Reconciliation Call Resolution](ADR-001-types-reconciliation-call-resolution.md) — Accepted (2026-12-11)
