@@ -17,8 +17,11 @@ ifeq ($(UNAME_S),Darwin)
     TS_LDFLAGS ?= -ltree-sitter -ltree-sitter-c
 else
     # Linux (Alpine / musl / Debian)
-    CLANG_CFLAGS ?=
-    CLANG_LDFLAGS ?= -lclang
+    LLVM_CONFIG ?= llvm-config
+    LLVM_INCLUDEDIR := $(shell $(LLVM_CONFIG) --includedir 2>/dev/null)
+    LLVM_LIBDIR := $(shell $(LLVM_CONFIG) --libdir 2>/dev/null)
+    CLANG_CFLAGS ?= $(if $(LLVM_INCLUDEDIR),-I$(LLVM_INCLUDEDIR),)
+    CLANG_LDFLAGS ?= $(if $(LLVM_LIBDIR),-L$(LLVM_LIBDIR) )-lclang
     TS_CFLAGS ?=
     TS_LDFLAGS ?= -ltree-sitter -ltree-sitter-c
 endif
