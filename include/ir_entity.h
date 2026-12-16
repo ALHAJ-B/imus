@@ -23,6 +23,7 @@ typedef struct {
     IRLinkage linkage;
     IRStorageClass storage_class;
     IRStorageDuration storage_duration;
+    IRChildRole role;           /* Structural clause role within parent construct */
     ExtensionSet* extensions;   /* Language-specific extensions */
 } IREntity;
 
@@ -52,6 +53,9 @@ IRStorageClass ir_entity_get_storage_class(const IREntity* entity);
 
 int ir_entity_set_storage_duration(IREntity* entity, IRStorageDuration storage_duration);
 IRStorageDuration ir_entity_get_storage_duration(const IREntity* entity);
+
+int ir_entity_set_role(IREntity* entity, IRChildRole role);
+IRChildRole ir_entity_get_role(const IREntity* entity);
 
 /* Extension set operations */
 ExtensionSet* ir_extension_set_create(void);

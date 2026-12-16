@@ -58,4 +58,5 @@ int ir_set_entity_type_id(IR* ir, EntityID entity_id, TypeID type_id);
 int ir_set_entity_linkage(IR* ir, EntityID entity_id, IRLinkage linkage);
 int ir_set_entity_storage_class(IR* ir, EntityID entity_id, IRStorageClass storage_class);
 int ir_set_entity_storage_duration(IR* ir, EntityID entity_id, IRStorageDuration storage_duration);
+int ir_set_entity_role(IR* ir, EntityID entity_id, IRChildRole role);
 #endif /* IR_H */

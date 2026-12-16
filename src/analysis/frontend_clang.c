@@ -13,9 +13,12 @@
  */
 typedef struct {
     IR* ir;
+    CXTranslationUnit tu;
     FileID file_id;
     EntityID current_parent_id;
     const char* target_file_path;
+    IRChildRole pending_role;
+    bool emit_stmt_expr;
 } ClangVisitorCtx;
 
 /*
@@ -298,22 +301,57 @@ static TypeID clang_entity_type_id(
     return clang_type_to_id(ir, clang_getCursorType(cursor), file_id);
 }
 
+static bool clang_is_stmt_or_expr_type(IRType type) {
+    switch (type) {
+        case IR_TYPE_TRANSLATION_UNIT:
+        case IR_TYPE_COMPOUND_STMT:
+        case IR_TYPE_DECL_STMT:
+        case IR_TYPE_IF_STMT:
+        case IR_TYPE_SWITCH_STMT:
+        case IR_TYPE_CASE_STMT:
+        case IR_TYPE_DEFAULT_STMT:
+        case IR_TYPE_FOR_STMT:
+        case IR_TYPE_WHILE_STMT:
+        case IR_TYPE_DO_WHILE_STMT:
+        case IR_TYPE_RETURN_STMT:
+        case IR_TYPE_BREAK_STMT:
+        case IR_TYPE_CONTINUE_STMT:
+        case IR_TYPE_GOTO_STMT:
+        case IR_TYPE_LABEL_STMT:
+        case IR_TYPE_EXPR_STMT:
+        case IR_TYPE_BINARY_EXPR:
+        case IR_TYPE_UNARY_EXPR:
+        case IR_TYPE_CALL_EXPR:
+        case IR_TYPE_CAST_EXPR:
+        case IR_TYPE_LITERAL:
+        case IR_TYPE_REFERENCE_EXPR:
+        case IR_TYPE_MEMBER_EXPR:
+        case IR_TYPE_INDEX_EXPR:
+        case IR_TYPE_ASSIGNMENT_EXPR:
+        case IR_TYPE_CONDITIONAL_EXPR:
+        case IR_TYPE_SIZEOF_EXPR:
+        case IR_TYPE_INIT_LIST_EXPR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void clang_enrich_entity_semantics(
     IR* ir,
     EntityID entity_id,
     CXCursor cursor,
-    IRType entity_type
+    IRType entity_type,
+    IRChildRole role
 ) {
     if (ir == NULL || entity_id == IR_INVALID_ID) {
         return;
     }
 
+    ir_set_entity_role(ir, entity_id, role != IR_ROLE_INVALID ? role : IR_ROLE_NONE);
+
     /* Non-declaration structural/statement/expression nodes have known absence */
-    if (entity_type == IR_TYPE_TRANSLATION_UNIT ||
-        entity_type == IR_TYPE_LOOP_STMT ||
-        entity_type == IR_TYPE_IF_STMT ||
-        entity_type == IR_TYPE_SWITCH_STMT ||
-        entity_type == IR_TYPE_CALL_EXPR) {
+    if (clang_is_stmt_or_expr_type(entity_type)) {
         ir_set_entity_linkage(ir, entity_id, IR_LINKAGE_NONE);
         ir_set_entity_storage_class(ir, entity_id, IR_STORAGE_NONE);
         ir_set_entity_storage_duration(ir, entity_id, IR_DURATION_NONE);
@@ -446,6 +484,298 @@ static enum CXChildVisitResult clang_find_callee_visitor(
     return CXChildVisit_Continue;
 }
 
+#define CLANG_MAX_DIRECT_CHILDREN 8
+
+typedef struct {
+    CXCursor items[CLANG_MAX_DIRECT_CHILDREN];
+    size_t count;
+} ClangChildList;
+
+static enum CXChildVisitResult clang_collect_children_visitor(
+    CXCursor cursor,
+    CXCursor parent,
+    CXClientData client_data
+) {
+    (void)parent;
+    ClangChildList* list = (ClangChildList*)client_data;
+    if (list->count < CLANG_MAX_DIRECT_CHILDREN) {
+        list->items[list->count++] = cursor;
+    }
+    return CXChildVisit_Continue;
+}
+
+static enum CXChildVisitResult clang_find_label_ref_visitor(
+    CXCursor cursor,
+    CXCursor parent,
+    CXClientData client_data
+) {
+    (void)parent;
+    ClangCalleeSearchCtx* search = (ClangCalleeSearchCtx*)client_data;
+    if (clang_getCursorKind(cursor) == CXCursor_LabelRef) {
+        search->spelling = clang_getCursorSpelling(cursor);
+        search->has_spelling = true;
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Recurse;
+}
+
+typedef struct {
+    CXCursor* items;
+    size_t count;
+    size_t capacity;
+} ClangDynChildList;
+
+static enum CXChildVisitResult clang_collect_dyn_children_visitor(
+    CXCursor cursor,
+    CXCursor parent,
+    CXClientData client_data
+) {
+    (void)parent;
+    ClangDynChildList* list = (ClangDynChildList*)client_data;
+    if (list->count >= list->capacity) {
+        size_t new_cap = (list->capacity == 0) ? 8 : (list->capacity * 2);
+        CXCursor* grown = (CXCursor*)realloc(list->items, new_cap * sizeof(CXCursor));
+        if (grown == NULL) {
+            return CXChildVisit_Break;
+        }
+        list->items = grown;
+        list->capacity = new_cap;
+    }
+    list->items[list->count++] = cursor;
+    return CXChildVisit_Continue;
+}
+
+static bool clang_locate_vardecl_equals(
+    CXTranslationUnit tu,
+    CXCursor var_cursor,
+    uint64_t* out_eq_offset
+) {
+    *out_eq_offset = 0;
+    if (tu == NULL) {
+        return false;
+    }
+
+    CXToken* tokens = NULL;
+    unsigned num_tokens = 0;
+    clang_tokenize(tu, clang_getCursorExtent(var_cursor), &tokens, &num_tokens);
+    if (tokens == NULL || num_tokens == 0) {
+        if (tokens != NULL) {
+            clang_disposeTokens(tu, tokens, num_tokens);
+        }
+        return false;
+    }
+
+    int depth = 0;
+    bool found = false;
+    for (unsigned i = 0; i < num_tokens; i++) {
+        CXString spell_cx = clang_getTokenSpelling(tu, tokens[i]);
+        const char* spell = clang_getCString(spell_cx);
+        if (spell != NULL) {
+            if (strcmp(spell, "(") == 0 || strcmp(spell, "[") == 0 || strcmp(spell, "{") == 0) {
+                depth++;
+            } else if (strcmp(spell, ")") == 0 || strcmp(spell, "]") == 0 || strcmp(spell, "}") == 0) {
+                if (depth > 0) {
+                    depth--;
+                }
+            } else if (depth == 0 && strcmp(spell, "=") == 0) {
+                unsigned line = 0, col = 0, offset = 0;
+                CXSourceLocation tok_loc = clang_getTokenLocation(tu, tokens[i]);
+                clang_getSpellingLocation(tok_loc, NULL, &line, &col, &offset);
+                *out_eq_offset = (uint64_t)offset;
+                found = true;
+            }
+        }
+        clang_disposeString(spell_cx);
+        if (found) {
+            break;
+        }
+    }
+
+    clang_disposeTokens(tu, tokens, num_tokens);
+    return found;
+}
+
+static bool clang_member_is_arrow(
+    CXTranslationUnit tu,
+    CXCursor member_cursor,
+    CXCursor base_cursor
+) {
+    if (tu != NULL) {
+        CXSourceLocation base_end = clang_getRangeEnd(clang_getCursorExtent(base_cursor));
+        CXSourceLocation mem_end = clang_getRangeEnd(clang_getCursorExtent(member_cursor));
+        CXSourceRange tail_range = clang_getRange(base_end, mem_end);
+
+        CXToken* tokens = NULL;
+        unsigned num_tokens = 0;
+        clang_tokenize(tu, tail_range, &tokens, &num_tokens);
+        bool seen_op = false;
+        bool is_arrow = false;
+        for (unsigned i = 0; i < num_tokens; i++) {
+            CXString spell_cx = clang_getTokenSpelling(tu, tokens[i]);
+            const char* spell = clang_getCString(spell_cx);
+            if (spell != NULL) {
+                if (strcmp(spell, "->") == 0) {
+                    seen_op = true;
+                    is_arrow = true;
+                } else if (strcmp(spell, ".") == 0) {
+                    seen_op = true;
+                    is_arrow = false;
+                }
+            }
+            clang_disposeString(spell_cx);
+            if (seen_op) {
+                break;
+            }
+        }
+        if (tokens != NULL) {
+            clang_disposeTokens(tu, tokens, num_tokens);
+        }
+        if (seen_op) {
+            return is_arrow;
+        }
+    }
+
+    CXType base_canon = clang_getCanonicalType(clang_getCursorType(base_cursor));
+    return base_canon.kind == CXType_Pointer;
+}
+
+static char* clang_first_token_text(CXTranslationUnit tu, CXCursor cursor) {
+    if (tu == NULL) {
+        return NULL;
+    }
+
+    CXToken* tokens = NULL;
+    unsigned num_tokens = 0;
+    clang_tokenize(tu, clang_getCursorExtent(cursor), &tokens, &num_tokens);
+    if (tokens == NULL || num_tokens == 0) {
+        if (tokens != NULL) {
+            clang_disposeTokens(tu, tokens, num_tokens);
+        }
+        return NULL;
+    }
+
+    CXString tok_cx = clang_getTokenSpelling(tu, tokens[0]);
+    const char* raw = clang_getCString(tok_cx);
+    char* copy = (raw != NULL && raw[0] != '\0') ? strdup(raw) : NULL;
+    clang_disposeString(tok_cx);
+    clang_disposeTokens(tu, tokens, num_tokens);
+    return copy;
+}
+
+static bool clang_locate_for_semicolons(
+    CXTranslationUnit tu,
+    CXCursor for_cursor,
+    CXCursor body_cursor,
+    uint64_t* out_semi1,
+    uint64_t* out_semi2
+) {
+    *out_semi1 = 0;
+    *out_semi2 = 0;
+    if (tu == NULL) {
+        return false;
+    }
+
+    CXSourceLocation start_loc = clang_getRangeStart(clang_getCursorExtent(for_cursor));
+    CXSourceLocation end_loc = clang_getRangeStart(clang_getCursorExtent(body_cursor));
+    CXSourceRange header_range = clang_getRange(start_loc, end_loc);
+
+    CXToken* tokens = NULL;
+    unsigned num_tokens = 0;
+    clang_tokenize(tu, header_range, &tokens, &num_tokens);
+    if (tokens == NULL || num_tokens == 0) {
+        if (tokens != NULL) {
+            clang_disposeTokens(tu, tokens, num_tokens);
+        }
+        return false;
+    }
+
+    int paren_depth = 0;
+    unsigned semis_found = 0;
+    for (unsigned i = 0; i < num_tokens; i++) {
+        CXString spell_cx = clang_getTokenSpelling(tu, tokens[i]);
+        const char* spell = clang_getCString(spell_cx);
+        if (spell != NULL) {
+            if (strcmp(spell, "(") == 0) {
+                paren_depth++;
+            } else if (strcmp(spell, ")") == 0) {
+                if (paren_depth > 0) {
+                    paren_depth--;
+                }
+            } else if (paren_depth == 1 && strcmp(spell, ";") == 0) {
+                unsigned line = 0, col = 0, offset = 0;
+                CXSourceLocation tok_loc = clang_getTokenLocation(tu, tokens[i]);
+                clang_getSpellingLocation(tok_loc, NULL, &line, &col, &offset);
+                if (semis_found == 0) {
+                    *out_semi1 = (uint64_t)offset;
+                } else if (semis_found == 1) {
+                    *out_semi2 = (uint64_t)offset;
+                }
+                semis_found++;
+            }
+        }
+        clang_disposeString(spell_cx);
+        if (semis_found >= 2) {
+            break;
+        }
+    }
+
+    clang_disposeTokens(tu, tokens, num_tokens);
+    return semis_found >= 2;
+}
+
+static enum CXChildVisitResult clang_ast_visitor(
+    CXCursor cursor,
+    CXCursor parent,
+    CXClientData client_data
+);
+
+static void clang_finalize_entity(
+    ClangVisitorCtx* ctx,
+    EntityID entity_id,
+    CXCursor cursor,
+    IRChildRole role
+) {
+    const IREntity* entity = ir_get_entity_const(ctx->ir, entity_id);
+    if (entity == NULL) {
+        return;
+    }
+
+    clang_enrich_entity_semantics(ctx->ir, entity_id, cursor, entity->type, role);
+    TypeID type_id = clang_entity_type_id(
+        ctx->ir,
+        cursor,
+        entity_id,
+        ctx->file_id,
+        entity->type
+    );
+    if (type_id != TYPE_INVALID_ID) {
+        ir_set_entity_type_id(ctx->ir, entity_id, type_id);
+    }
+}
+
+static void clang_dispatch_direct_child(
+    ClangVisitorCtx* base_ctx,
+    EntityID parent_entity_id,
+    CXCursor parent_cursor,
+    CXCursor child_cursor,
+    IRChildRole role,
+    bool emit_stmt_expr
+) {
+    ClangVisitorCtx sub_ctx = {
+        .ir = base_ctx->ir,
+        .tu = base_ctx->tu,
+        .file_id = base_ctx->file_id,
+        .current_parent_id = parent_entity_id,
+        .target_file_path = base_ctx->target_file_path,
+        .pending_role = role,
+        .emit_stmt_expr = emit_stmt_expr
+    };
+    enum CXChildVisitResult res = clang_ast_visitor(child_cursor, parent_cursor, &sub_ctx);
+    if (res == CXChildVisit_Recurse) {
+        clang_visitChildren(child_cursor, clang_ast_visitor, &sub_ctx);
+    }
+}
+
 /*
  * Visitor callback invoked for each AST cursor node.
  */
@@ -454,7 +784,6 @@ static enum CXChildVisitResult clang_ast_visitor(
     CXCursor parent,
     CXClientData client_data
 ) {
-    (void)parent;
     ClangVisitorCtx* ctx = (ClangVisitorCtx*)client_data;
 
     /* Filter out nodes originating from system headers / external includes */
@@ -466,11 +795,31 @@ static enum CXChildVisitResult clang_ast_visitor(
     enum CXCursorKind kind = clang_getCursorKind(cursor);
     SourceRange range = clang_loc_to_range(cursor, ctx->file_id);
 
+    /* Unwrap function's outermost CompoundStmt so parameters and top-level locals share FUNCTION_DEF parent */
+    if (kind == CXCursor_CompoundStmt && clang_getCursorKind(parent) == CXCursor_FunctionDecl) {
+        ClangVisitorCtx body_ctx = {
+            .ir = ctx->ir,
+            .tu = ctx->tu,
+            .file_id = ctx->file_id,
+            .current_parent_id = ctx->current_parent_id,
+            .target_file_path = ctx->target_file_path,
+            .pending_role = IR_ROLE_NONE,
+            .emit_stmt_expr = true
+        };
+        clang_visitChildren(cursor, clang_ast_visitor, &body_ctx);
+        return CXChildVisit_Continue;
+    }
+
     CXString name_cx = clang_getCursorSpelling(cursor);
     const char* raw_name = clang_getCString(name_cx);
     const char* name = (raw_name != NULL && strlen(raw_name) > 0) ? raw_name : NULL;
 
     EntityID new_entity_id = IR_INVALID_ID;
+    IRChildRole assigned_role = ctx->pending_role != IR_ROLE_INVALID
+        ? ctx->pending_role
+        : IR_ROLE_NONE;
+    bool custom_child_dispatch = false;
+    bool child_emit_stmt_expr = false;
 
     switch (kind) {
         /*
@@ -505,11 +854,14 @@ static enum CXChildVisitResult clang_ast_visitor(
                 IR_PROV_CLANG,
                 IR_STATUS_VALID
             );
+            assigned_role = IR_ROLE_NONE;
             break;
         }
 
         /*
-         * Variables: global if parent is TU, local if enclosed in a function/block
+         * Variables: global if parent is TU, local if enclosed in a function/block.
+         * Only cursors occurring strictly after top-level `=` are extracted as IR_ROLE_INIT,
+         * preventing array bounds (`int *arr[3];`) or TypeRefs from acting as initializers.
          */
         case CXCursor_VarDecl: {
             const IREntity* parent_entity = ir_get_entity_const(ctx->ir, ctx->current_parent_id);
@@ -526,6 +878,37 @@ static enum CXChildVisitResult clang_ast_visitor(
                 IR_PROV_CLANG,
                 IR_STATUS_VALID
             );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            uint64_t eq_offset = 0;
+            bool has_eq = clang_locate_vardecl_equals(ctx->tu, cursor, &eq_offset);
+
+            ClangDynChildList vchildren = {0};
+            clang_visitChildren(cursor, clang_collect_dyn_children_visitor, &vchildren);
+            for (size_t i = 0; i < vchildren.count; i++) {
+                SourceRange cr = clang_loc_to_range(vchildren.items[i], ctx->file_id);
+                if (has_eq && cr.start_byte > eq_offset) {
+                    clang_dispatch_direct_child(
+                        ctx,
+                        new_entity_id,
+                        cursor,
+                        vchildren.items[i],
+                        IR_ROLE_INIT,
+                        true
+                    );
+                } else {
+                    clang_dispatch_direct_child(
+                        ctx,
+                        new_entity_id,
+                        cursor,
+                        vchildren.items[i],
+                        IR_ROLE_NONE,
+                        false
+                    );
+                }
+            }
+            free(vchildren.items);
+            custom_child_dispatch = true;
             break;
         }
 
@@ -611,20 +994,108 @@ static enum CXChildVisitResult clang_ast_visitor(
         }
 
         /*
-         * High-level Control Flow Constructs
+         * Nested Compound Blocks (`{ ... }` inside control flow or nested lexical scopes)
          */
-        case CXCursor_ForStmt:
-        case CXCursor_WhileStmt:
-        case CXCursor_DoStmt: {
+        case CXCursor_CompoundStmt: {
             new_entity_id = ir_add_entity(
                 ctx->ir,
-                IR_TYPE_LOOP_STMT,
+                IR_TYPE_COMPOUND_STMT,
                 NULL,
                 ctx->current_parent_id,
                 range,
                 IR_PROV_CLANG,
                 IR_STATUS_VALID
             );
+            child_emit_stmt_expr = true;
+            break;
+        }
+
+        /*
+         * Specific Loop Constructs (`for`, `while`, `do-while`) with Clause Roles
+         */
+        case CXCursor_ForStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_FOR_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count > 0) {
+                CXCursor body_cursor = children.items[children.count - 1];
+                uint64_t semi1 = 0, semi2 = 0;
+                bool have_semis = children.count > 1 &&
+                    clang_locate_for_semicolons(ctx->tu, cursor, body_cursor, &semi1, &semi2);
+
+                for (size_t i = 0; i + 1 < children.count; i++) {
+                    SourceRange cr = clang_loc_to_range(children.items[i], ctx->file_id);
+                    IRChildRole crole = IR_ROLE_UNKNOWN;
+                    if (have_semis) {
+                        if (cr.start_byte < semi1) crole = IR_ROLE_INIT;
+                        else if (cr.start_byte < semi2) crole = IR_ROLE_CONDITION;
+                        else crole = IR_ROLE_UPDATE;
+                    } else if (children.count == 4) {
+                        crole = (i == 0) ? IR_ROLE_INIT : ((i == 1) ? IR_ROLE_CONDITION : IR_ROLE_UPDATE);
+                    }
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[i], crole, true);
+                }
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, body_cursor, IR_ROLE_BODY, true);
+            }
+            custom_child_dispatch = true;
+            break;
+        }
+
+        case CXCursor_WhileStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_WHILE_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_CONDITION, true);
+            }
+            if (children.count >= 2) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[1], IR_ROLE_BODY, true);
+            }
+            custom_child_dispatch = true;
+            break;
+        }
+
+        case CXCursor_DoStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_DO_WHILE_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_BODY, true);
+            }
+            if (children.count >= 2) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[1], IR_ROLE_CONDITION, true);
+            }
+            custom_child_dispatch = true;
             break;
         }
 
@@ -638,6 +1109,20 @@ static enum CXChildVisitResult clang_ast_visitor(
                 IR_PROV_CLANG,
                 IR_STATUS_VALID
             );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_CONDITION, true);
+            }
+            if (children.count >= 2) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[1], IR_ROLE_THEN, true);
+            }
+            if (children.count >= 3) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[2], IR_ROLE_ELSE, true);
+            }
+            custom_child_dispatch = true;
             break;
         }
 
@@ -651,11 +1136,167 @@ static enum CXChildVisitResult clang_ast_visitor(
                 IR_PROV_CLANG,
                 IR_STATUS_VALID
             );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_CONDITION, true);
+            }
+            if (children.count >= 2) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[1], IR_ROLE_BODY, true);
+            }
+            custom_child_dispatch = true;
+            break;
+        }
+
+        case CXCursor_CaseStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_CASE_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_CASE_VALUE, true);
+            }
+            /* Emit attached statement into the enclosing switch block sequence */
+            if (children.count >= 2) {
+                clang_dispatch_direct_child(ctx, ctx->current_parent_id, cursor, children.items[1], IR_ROLE_NONE, true);
+            }
+            custom_child_dispatch = true;
+            break;
+        }
+
+        case CXCursor_DefaultStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_DEFAULT_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, ctx->current_parent_id, cursor, children.items[0], IR_ROLE_NONE, true);
+            }
+            custom_child_dispatch = true;
             break;
         }
 
         /*
-         * Call Expressions: preserve individual call occurrences and source ranges
+         * Terminators, Jumps & Labels (`return`, `break`, `continue`, `goto`, `label:`)
+         */
+        case CXCursor_ReturnStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_RETURN_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_RETURN_VALUE, true);
+            }
+            custom_child_dispatch = true;
+            break;
+        }
+
+        case CXCursor_BreakStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_BREAK_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            break;
+        }
+
+        case CXCursor_ContinueStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_CONTINUE_STMT,
+                NULL,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            break;
+        }
+
+        case CXCursor_GotoStmt: {
+            ClangCalleeSearchCtx label_search = { .has_spelling = false, .is_indirect = false };
+            clang_visitChildren(cursor, clang_find_label_ref_visitor, &label_search);
+            const char* target_label = name;
+            if (label_search.has_spelling) {
+                const char* raw_lbl = clang_getCString(label_search.spelling);
+                if (raw_lbl != NULL && raw_lbl[0] != '\0') {
+                    target_label = raw_lbl;
+                }
+            }
+
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_GOTO_STMT,
+                target_label,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            if (label_search.has_spelling) {
+                clang_disposeString(label_search.spelling);
+            }
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+            custom_child_dispatch = true;
+            break;
+        }
+
+        case CXCursor_LabelStmt: {
+            new_entity_id = ir_add_entity(
+                ctx->ir,
+                IR_TYPE_LABEL_STMT,
+                name,
+                ctx->current_parent_id,
+                range,
+                IR_PROV_CLANG,
+                IR_STATUS_VALID
+            );
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangChildList children = { .count = 0 };
+            clang_visitChildren(cursor, clang_collect_children_visitor, &children);
+            if (children.count >= 1) {
+                clang_dispatch_direct_child(ctx, new_entity_id, cursor, children.items[0], IR_ROLE_BODY, true);
+            }
+            custom_child_dispatch = true;
+            break;
+        }
+
+        /*
+         * Call Expressions: preserve individual call occurrences, callee target, and ordered arguments
          */
         case CXCursor_CallExpr: {
             const char* callee_name = NULL;
@@ -672,7 +1313,6 @@ static enum CXChildVisitResult clang_ast_visitor(
                         callee_name = raw_ref;
                     }
                 }
-                /* Non-function referenced cursors (ParmDecl, VarDecl, FieldDecl) are indirect calls -> NULL */
             } else {
                 ClangCalleeSearchCtx search = { .has_spelling = false, .is_indirect = false };
                 clang_visitChildren(cursor, clang_find_callee_visitor, &search);
@@ -703,43 +1343,335 @@ static enum CXChildVisitResult clang_ast_visitor(
             if (dispose_ref_name) {
                 clang_disposeString(ref_name_cx);
             }
+
+            clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+            ClangDynChildList cchildren = {0};
+            clang_visitChildren(cursor, clang_collect_dyn_children_visitor, &cchildren);
+            if (cchildren.count >= 1) {
+                clang_dispatch_direct_child(
+                    ctx,
+                    new_entity_id,
+                    cursor,
+                    cchildren.items[0],
+                    IR_ROLE_CALLEE,
+                    true
+                );
+            }
+            for (size_t i = 1; i < cchildren.count; i++) {
+                clang_dispatch_direct_child(
+                    ctx,
+                    new_entity_id,
+                    cursor,
+                    cchildren.items[i],
+                    IR_ROLE_ARG,
+                    true
+                );
+            }
+            free(cchildren.items);
+            custom_child_dispatch = true;
+            break;
+        }
+
+        /*
+         * Recursive Statement & Sub-Expressions (decomposed into individual operations)
+         */
+        case CXCursor_CompoundAssignOperator:
+        case CXCursor_BinaryOperator: {
+            if (ctx->emit_stmt_expr) {
+                enum CXBinaryOperatorKind bop = clang_getCursorBinaryOperatorKind(cursor);
+                CXString op_cx = clang_getBinaryOperatorKindSpelling(bop);
+                const char* op_raw = clang_getCString(op_cx);
+                const char* op_name = (op_raw != NULL && op_raw[0] != '\0') ? op_raw : NULL;
+                bool is_assign = (kind == CXCursor_CompoundAssignOperator) ||
+                                 (bop >= CXBinaryOperator_Assign && bop <= CXBinaryOperator_OrAssign);
+
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    is_assign ? IR_TYPE_ASSIGNMENT_EXPR : IR_TYPE_BINARY_EXPR,
+                    op_name,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_disposeString(op_cx);
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangChildList bchildren = { .count = 0 };
+                clang_visitChildren(cursor, clang_collect_children_visitor, &bchildren);
+                if (bchildren.count >= 1) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, bchildren.items[0], IR_ROLE_LHS, true);
+                }
+                if (bchildren.count >= 2) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, bchildren.items[1], IR_ROLE_RHS, true);
+                }
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_UnaryOperator: {
+            if (ctx->emit_stmt_expr) {
+                enum CXUnaryOperatorKind uop = clang_getCursorUnaryOperatorKind(cursor);
+                CXString op_cx = clang_getUnaryOperatorKindSpelling(uop);
+                const char* op_raw = clang_getCString(op_cx);
+                const char* op_name = (op_raw != NULL && op_raw[0] != '\0') ? op_raw : NULL;
+                bool is_postfix = (uop == CXUnaryOperator_PostInc || uop == CXUnaryOperator_PostDec);
+
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_UNARY_EXPR,
+                    op_name,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_disposeString(op_cx);
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangChildList uchildren = { .count = 0 };
+                clang_visitChildren(cursor, clang_collect_children_visitor, &uchildren);
+                if (uchildren.count >= 1) {
+                    clang_dispatch_direct_child(
+                        ctx,
+                        new_entity_id,
+                        cursor,
+                        uchildren.items[0],
+                        is_postfix ? IR_ROLE_POSTFIX_OPERAND : IR_ROLE_OPERAND,
+                        true
+                    );
+                }
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_UnaryExpr: {
+            /* sizeof(...) / _Alignof(...): operand is unevaluated at runtime */
+            if (ctx->emit_stmt_expr) {
+                char* kw = clang_first_token_text(ctx->tu, cursor);
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_SIZEOF_EXPR,
+                    kw != NULL ? kw : "sizeof",
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                free(kw);
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_ConditionalOperator: {
+            if (ctx->emit_stmt_expr) {
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_CONDITIONAL_EXPR,
+                    "?:",
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangChildList tchildren = { .count = 0 };
+                clang_visitChildren(cursor, clang_collect_children_visitor, &tchildren);
+                if (tchildren.count >= 1) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, tchildren.items[0], IR_ROLE_CONDITION, true);
+                }
+                if (tchildren.count >= 2) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, tchildren.items[1], IR_ROLE_THEN, true);
+                }
+                if (tchildren.count >= 3) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, tchildren.items[2], IR_ROLE_ELSE, true);
+                }
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_InitListExpr: {
+            if (ctx->emit_stmt_expr) {
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_INIT_LIST_EXPR,
+                    NULL,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangDynChildList ichildren = {0};
+                clang_visitChildren(cursor, clang_collect_dyn_children_visitor, &ichildren);
+                for (size_t i = 0; i < ichildren.count; i++) {
+                    clang_dispatch_direct_child(
+                        ctx,
+                        new_entity_id,
+                        cursor,
+                        ichildren.items[i],
+                        IR_ROLE_ARG,
+                        true
+                    );
+                }
+                free(ichildren.items);
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_DeclRefExpr: {
+            if (ctx->emit_stmt_expr) {
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_REFERENCE_EXPR,
+                    name,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+            }
+            break;
+        }
+
+        case CXCursor_IntegerLiteral:
+        case CXCursor_FloatingLiteral:
+        case CXCursor_CharacterLiteral:
+        case CXCursor_StringLiteral: {
+            if (ctx->emit_stmt_expr) {
+                char* lit_text = clang_first_token_text(ctx->tu, cursor);
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_LITERAL,
+                    lit_text != NULL ? lit_text : name,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                free(lit_text);
+            }
+            break;
+        }
+
+        case CXCursor_MemberRefExpr: {
+            if (ctx->emit_stmt_expr) {
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_MEMBER_EXPR,
+                    name,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangChildList mchildren = { .count = 0 };
+                clang_visitChildren(cursor, clang_collect_children_visitor, &mchildren);
+                if (mchildren.count >= 1) {
+                    bool is_arrow = clang_member_is_arrow(ctx->tu, cursor, mchildren.items[0]);
+                    clang_dispatch_direct_child(
+                        ctx,
+                        new_entity_id,
+                        cursor,
+                        mchildren.items[0],
+                        is_arrow ? IR_ROLE_DEREF_BASE : IR_ROLE_MEMBER_BASE,
+                        true
+                    );
+                }
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_ArraySubscriptExpr: {
+            if (ctx->emit_stmt_expr) {
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_INDEX_EXPR,
+                    NULL,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangChildList achildren = { .count = 0 };
+                clang_visitChildren(cursor, clang_collect_children_visitor, &achildren);
+                if (achildren.count >= 1) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, achildren.items[0], IR_ROLE_LHS, true);
+                }
+                if (achildren.count >= 2) {
+                    clang_dispatch_direct_child(ctx, new_entity_id, cursor, achildren.items[1], IR_ROLE_RHS, true);
+                }
+                custom_child_dispatch = true;
+            }
+            break;
+        }
+
+        case CXCursor_CStyleCastExpr: {
+            if (ctx->emit_stmt_expr) {
+                new_entity_id = ir_add_entity(
+                    ctx->ir,
+                    IR_TYPE_CAST_EXPR,
+                    NULL,
+                    ctx->current_parent_id,
+                    range,
+                    IR_PROV_CLANG,
+                    IR_STATUS_VALID
+                );
+                clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
+                ClangChildList kchildren = { .count = 0 };
+                clang_visitChildren(cursor, clang_collect_children_visitor, &kchildren);
+                if (kchildren.count >= 1) {
+                    clang_dispatch_direct_child(
+                        ctx,
+                        new_entity_id,
+                        cursor,
+                        kchildren.items[kchildren.count - 1],
+                        IR_ROLE_OPERAND,
+                        true
+                    );
+                }
+                custom_child_dispatch = true;
+            }
             break;
         }
 
         default:
-            /* Other syntactic nodes: do not create top-level entity, but recurse */
+            /* Transparent AST nodes (DeclStmt, UnexposedExpr, ParenExpr): recurse preserving ctx */
             break;
     }
 
     clang_disposeString(name_cx);
 
-    if (new_entity_id != IR_INVALID_ID) {
-        const IREntity* entity = ir_get_entity_const(ctx->ir, new_entity_id);
-        if (entity != NULL) {
-            clang_enrich_entity_semantics(ctx->ir, new_entity_id, cursor, entity->type);
-            TypeID type_id = clang_entity_type_id(
-                ctx->ir,
-                cursor,
-                new_entity_id,
-                ctx->file_id,
-                entity->type
-            );
-            if (type_id != TYPE_INVALID_ID) {
-                ir_set_entity_type_id(ctx->ir, new_entity_id, type_id);
-            }
-        }
+    if (custom_child_dispatch) {
+        return CXChildVisit_Continue;
     }
 
-    /*
-     * If this cursor established a new entity, recurse into its children
-     * using the new entity as their parent in the containment tree.
-     */
     if (new_entity_id != IR_INVALID_ID) {
+        clang_finalize_entity(ctx, new_entity_id, cursor, assigned_role);
+
         ClangVisitorCtx child_ctx = {
             .ir = ctx->ir,
+            .tu = ctx->tu,
             .file_id = ctx->file_id,
             .current_parent_id = new_entity_id,
-            .target_file_path = ctx->target_file_path
+            .target_file_path = ctx->target_file_path,
+            .pending_role = IR_ROLE_NONE,
+            .emit_stmt_expr = child_emit_stmt_expr
         };
         clang_visitChildren(cursor, clang_ast_visitor, &child_ctx);
         const IREntity* entity = ir_get_entity_const(ctx->ir, new_entity_id);
@@ -758,7 +1690,7 @@ static enum CXChildVisitResult clang_ast_visitor(
         return CXChildVisit_Continue;
     }
 
-    /* If no entity was created for this cursor, continue recursing under existing parent */
+    /* If no entity was created for this cursor, continue recursing under existing parent & role */
     return CXChildVisit_Recurse;
 }
 
@@ -830,14 +1762,17 @@ int parse_c_clang(
         IR_PROV_CLANG,
         overall_status
     );
-    clang_enrich_entity_semantics(ir, tu_id, root_cursor, IR_TYPE_TRANSLATION_UNIT);
+    clang_enrich_entity_semantics(ir, tu_id, root_cursor, IR_TYPE_TRANSLATION_UNIT, IR_ROLE_NONE);
 
     /* 6. Recursively visit all child cursors */
     ClangVisitorCtx ctx = {
         .ir = ir,
+        .tu = tu,
         .file_id = file_id,
         .current_parent_id = tu_id,
-        .target_file_path = file_path
+        .target_file_path = file_path,
+        .pending_role = IR_ROLE_NONE,
+        .emit_stmt_expr = false
     };
 
     clang_visitChildren(root_cursor, clang_ast_visitor, &ctx);

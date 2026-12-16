@@ -50,6 +50,54 @@ static size_t count_call_edges_to(const IREntity* caller, EntityID target_id) {
     return matches;
 }
 
+static void test_incomplete_ingestion_is_not_reconciled(FrontendKind frontend) {
+    IR* ir = ir_create();
+    assert(ir != NULL);
+
+    const char* excluded_directories[] = {"generated"};
+    IRIngestionConfig config = ir_ingestion_default_config(frontend);
+    config.excluded_directory_names = excluded_directories;
+    config.excluded_directory_count = 1;
+
+    IRIngestionReport report = {0};
+    assert(ir_ingest_directory_report(
+        ir,
+        "tests/fixtures/ingestion_status",
+        &config,
+        &report
+    ) == -1);
+    assert(report.discovered_files == 3);
+    assert(report.ingested_files == 2);
+    assert(report.failed_files == 1);
+    assert(!report.input_complete);
+    assert(!report.postprocessing_complete);
+    assert(!report.complete);
+    assert(ir_file_count(ir) == 3);
+
+    EntityID declaration = find_entity_in_file(
+        ir,
+        "api.h",
+        "ingestion_status_linked",
+        IR_TYPE_FUNCTION_DECL
+    );
+    EntityID definition = find_entity_in_file(
+        ir,
+        "linked.c",
+        "ingestion_status_linked",
+        IR_TYPE_FUNCTION_DEF
+    );
+    assert(declaration != IR_INVALID_ID && definition != IR_INVALID_ID);
+    assert(ir_get_entity_const(ir, declaration)->definition_id == IR_INVALID_ID);
+    assert(find_entity_in_file(
+        ir,
+        "ignored.c",
+        "ingestion_status_ignored",
+        IR_TYPE_FUNCTION_DEF
+    ) == IR_INVALID_ID);
+
+    ir_destroy(ir);
+}
+
 /*
  * 1. Preserve original multifile test scenarios:
  *    - Disabled auto_reconcile configuration + manual ir_reconcile_symbols(ir)
@@ -241,10 +289,12 @@ int main(void) {
     printf("  -> Verifying FRONTEND_CLANG...\n");
     test_legacy_and_auto_multifile(FRONTEND_CLANG);
     test_multifile_calls_and_linkage(FRONTEND_CLANG);
+    test_incomplete_ingestion_is_not_reconciled(FRONTEND_CLANG);
 
     printf("  -> Verifying FRONTEND_TREE_SITTER...\n");
     test_legacy_and_auto_multifile(FRONTEND_TREE_SITTER);
     test_multifile_calls_and_linkage(FRONTEND_TREE_SITTER);
+    test_incomplete_ingestion_is_not_reconciled(FRONTEND_TREE_SITTER);
 
     printf("Multi-file ingestion, reconciliation & call-resolution tests passed for all frontends!\n");
     return 0;

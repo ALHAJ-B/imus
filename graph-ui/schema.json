@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI Code Reviewer IR Graph",
+  "description": "Minimal JSON interchange format between the C IR engine and the graph-ui frontend.",
+  "type": "object",
+  "required": ["version", "files"],
+  "allOf": [
+    {
+      "if": {
+        "required": ["graph_kind"],
+        "properties": { "graph_kind": { "const": "BUNDLE" } }
+      },
+      "then": { "required": ["function", "symbols", "graphs"] },
+      "else": { "required": ["entities", "edges"] }
+    }
+  ],
+  "properties": {
+    "version": {
+      "type": "string",
+      "const": "0.1"
+    },
+    "graph_kind": {
+      "type": "string",
+      "enum": ["IR", "CFG", "DFG", "PDG", "BUNDLE"]
+    },
+    "function": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "name": { "type": ["string", "null"] }
+      }
+    },
+    "symbols": { "type": "array", "items": { "type": "object" } },
+    "graphs": {
+      "type": "object",
+      "required": ["CFG", "DFG", "PDG"],
+      "properties": {
+        "CFG": { "$ref": "#/$defs/graph" },
+        "DFG": { "$ref": "#/$defs/graph" },
+        "PDG": { "$ref": "#/$defs/graph" }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "path"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "path": { "type": "string" }
+        }
+      }
+    },
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "type"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "parent_id": { "type": ["integer", "null"] },
+          "definition_id": { "type": ["integer", "null"] },
+          "type": { "type": "string", "description": "IRType enum name without IR_TYPE_ prefix, e.g. FUNCTION_DEF" },
+          "name": { "type": ["string", "null"] },
+          "type_repr": { "type": ["string", "null"], "description": "Optional canonical type string from TypeTable" },
+          "provenance": { "type": "string", "enum": ["UNKNOWN", "TREE_SITTER", "CLANG"] },
+          "status": { "type": "string", "enum": ["VALID", "PARTIAL", "ERROR_NODE"] },
+          "linkage": { "type": ["string", "null"] },
+          "storage_class": { "type": ["string", "null"] },
+          "storage_duration": { "type": ["string", "null"] },
+          "source_range": {
+            "type": ["object", "null"],
+            "properties": {
+              "file_id": { "type": "integer" },
+              "start_line": { "type": "integer" },
+              "start_col": { "type": "integer" },
+              "end_line": { "type": "integer" },
+              "end_col": { "type": "integer" }
+            }
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "source_id", "target_id", "kind"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "source_id": { "type": "integer", "minimum": 1 },
+          "target_id": { "type": "integer", "minimum": 1 },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "CALL",
+              "DATA_DEPENDENCY",
+              "TYPE_REFERENCE",
+              "MEMORY_DEPENDENCY",
+              "CONTROL_DEPENDENCY",
+              "CONTROL_FLOW"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "graph": {
+      "type": "object",
+      "required": ["graph_kind", "entities", "edges"],
+      "properties": {
+        "graph_kind": { "type": "string", "enum": ["CFG", "DFG", "PDG"] },
+        "entities": { "type": "array", "items": { "type": "object" } },
+        "edges": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  }
+}

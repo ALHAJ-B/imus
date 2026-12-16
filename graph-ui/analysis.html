@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Analysis Graphs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --bg: #f8fafc;
+      --panel: #fff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --blue: #2563eb;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; }
+    body { display: flex; flex-direction: column; overflow: hidden; color: var(--text); background: var(--bg); font-size: 12px; }
+    button, input, select { font: inherit; }
+    .topbar { min-height: 56px; padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    h1 { margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap; }
+    .toolbar { display: flex; align-items: center; gap: 8px; }
+    .toolbar label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; }
+    select, .toolbar button, .file-label { height: 30px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--panel); cursor: pointer; }
+    .toolbar button:hover, .file-label:hover { border-color: #93c5fd; background: #eff6ff; }
+    .file-label { display: inline-flex; align-items: center; }
+    #file-input { display: none; }
+    #workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 330px; }
+    #canvas-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(#dbe3ee .8px, transparent .8px); background-size: 20px 20px; }
+    #canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+    #canvas.dragging { cursor: grabbing; }
+    #inspector { min-width: 0; min-height: 0; padding: 18px 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel); }
+    #inspector h2 { margin: 0 0 6px; font-size: 14px; overflow-wrap: anywhere; }
+    .muted { color: var(--muted); }
+    .section { margin-top: 16px; }
+    .section h3 { margin: 0 0 7px; color: var(--muted); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
+    pre { max-height: 220px; padding: 9px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; color: #075985; background: #f0f9ff; font: 10px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    dl { display: grid; grid-template-columns: 90px 1fr; gap: 5px 8px; margin: 0; }
+    dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+    .links { display: grid; gap: 5px; }
+    .links button { padding: 6px 7px; border: 1px solid var(--border); border-radius: 5px; background: white; color: var(--text); cursor: pointer; text-align: left; }
+    .links button:hover { border-color: #93c5fd; background: #eff6ff; }
+    #symbols { width: 330px; max-height: 235px; position: absolute; bottom: 34px; left: 12px; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; background: rgba(255,255,255,.97); box-shadow: 0 5px 18px rgba(15,23,42,.12); }
+    #symbols header { padding: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--border); }
+    #symbols h2 { margin: 0; font-size: 11px; }
+    #symbol-search { width: 150px; height: 25px; padding: 0 7px; border: 1px solid var(--border); border-radius: 4px; font-size: 10px; }
+    #symbol-list { overflow: auto; }
+    .symbol-row { width: 100%; padding: 6px 8px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; border: 0; border-bottom: 1px solid #f1f5f9; background: transparent; cursor: pointer; text-align: left; }
+    .symbol-row:hover, .symbol-row.selected { background: #eff6ff; }
+    .symbol-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .symbol-meta { color: var(--muted); font: 9px var(--mono); }
+    #status { position: absolute; bottom: 8px; left: 12px; max-width: calc(100% - 24px); padding: 4px 7px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); background: rgba(255,255,255,.93); font: 9px var(--mono); }
+    #status.error { color: #be123c; border-color: #fecdd3; }
+    .edge { fill: none; stroke-width: 1.7px; vector-effect: non-scaling-stroke; cursor: pointer; }
+    .edge.data { stroke: #2563eb; }
+    .edge.memory { stroke: #e11d48; stroke-dasharray: 5 4; }
+    .edge.control { stroke: #7c3aed; }
+    .edge.flow { stroke: #64748b; }
+    .node { cursor: pointer; }
+    .node rect { fill: #fff; stroke: #cbd5e1; stroke-width: 1px; filter: drop-shadow(0 1px 3px rgba(15,23,42,.08)); }
+    .node.control rect { fill: #faf5ff; stroke: #c4b5fd; }
+    .node.entry rect { fill: #1e293b; stroke: #0f172a; }
+    .node.selected rect { fill: #eff6ff; stroke: var(--blue); stroke-width: 2px; }
+    .node.entry.selected rect { fill: #1e3a8a; }
+    .node-kind { fill: #64748b; font: 8px Inter, sans-serif; font-weight: 600; pointer-events: none; }
+    .node-label { fill: #0f172a; font: 10px var(--mono); pointer-events: none; }
+    .node.entry .node-kind, .node.entry .node-label { fill: #f8fafc; }
+    .node.control .node-kind { fill: #6d28d9; }
+    #empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; color: var(--muted); text-align: center; pointer-events: none; }
+    #empty[hidden] { display: none; }
+    @media (max-width: 850px) {
+      .topbar { align-items: flex-start; flex-direction: column; }
+      .toolbar { width: 100%; overflow-x: auto; }
+      #workspace { grid-template-columns: minmax(0, 1fr) minmax(260px, 35%); }
+      #symbols { width: min(330px, calc(100% - 24px)); }
+    }
+    @media (max-width: 650px) {
+      body { overflow: auto; }
+      #workspace { min-height: 900px; display: flex; flex-direction: column; }
+      #canvas-pane { height: 600px; flex: none; }
+      #inspector { min-height: 300px; border-top: 1px solid var(--border); border-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="page-title">Project Analysis Graphs</h1>
+    <div class="toolbar" aria-label="Graph controls">
+      <label>Graph <select id="graph-kind" disabled><option>Load a graph bundle</option></select></label>
+      <label>Edges <select id="edge-filter" disabled><option value="all">All edges</option></select></label>
+      <label>Labels <select id="label-mode" disabled><option value="name">Operation</option><option value="source">Source code</option></select></label>
+      <button id="fit-button" type="button" disabled>Fit</button>
+      <button id="reset-button" type="button" disabled>Reset</button>
+      <label class="file-label" for="file-input">Open JSON</label>
+      <input id="file-input" type="file" accept=".json,application/json">
+    </div>
+  </header>
+  <main id="workspace">
+    <section id="canvas-pane" aria-label="Interactive graph canvas">
+      <svg id="canvas" role="img" aria-label="Analysis graph">
+        <defs>
+          <marker id="arrow-data" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"></path></marker>
+          <marker id="arrow-memory" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#e11d48"></path></marker>
+          <marker id="arrow-control" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"></path></marker>
+          <marker id="arrow-flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"></path></marker>
+        </defs>
+        <g id="viewport"></g>
+      </svg>
+      <div id="empty">Open a bundled analysis JSON to explore its CFG, DFG, and PDG.</div>
+      <section id="symbols" aria-label="Symbol table">
+        <header><h2>Symbols</h2><input id="symbol-search" type="search" placeholder="Filter symbols" aria-label="Filter symbols"></header>
+        <div id="symbol-list"><p class="muted" style="padding:0 8px">Load a bundle to list symbols.</p></div>
+      </section>
+      <div id="status" role="status">No graph loaded</div>
+    </section>
+    <aside id="inspector" aria-live="polite">
+      <h2>Details</h2>
+      <p class="muted">Select a graph node, edge, or symbol to inspect it and navigate dependencies.</p>
+    </aside>
+  </main>
+  <script src="https://cdn.jsdelivr.net/npm/elkjs@0.9.3/lib/elk.bundled.js"></script>
+  <script src="./analysis.js"></script>
+</body>
+</html>

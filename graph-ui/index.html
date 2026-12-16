@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLVM Data Dependence Graph — compute()</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg-app: #f8fafc;
+      --bg-panel: #ffffff;
+      --border-subtle: #e2e8f0;
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #94a3b8;
+      --blue: #2563eb;
+      --blue-soft: #dbeafe;
+      --rose: #e11d48;
+      --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body { width: 100%; height: 100%; margin: 0; }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color: var(--text-primary);
+      background: var(--bg-app);
+      font-size: 12px;
+    }
+
+    button { font: inherit; }
+
+    .topbar {
+      height: 56px;
+      min-height: 56px;
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      z-index: 2;
+    }
+
+    .title-area {
+      min-width: 260px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    h1 {
+      margin: 0;
+      white-space: nowrap;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -.015em;
+    }
+
+    .legend-pills {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .legend-pill {
+      height: 23px;
+      padding: 0 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      background: var(--bg-app);
+      color: var(--text-secondary);
+      font-size: 9px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .legend-line {
+      width: 13px;
+      border-top: 2px solid currentColor;
+    }
+    .legend-line.def-use { color: var(--blue); }
+    .legend-line.memory { color: var(--rose); border-top-style: dashed; }
+    .legend-line.rooted { color: var(--text-muted); border-top-width: 1px; }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      white-space: nowrap;
+    }
+
+    .segmented {
+      height: 31px;
+      padding: 3px;
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      background: #f1f5f9;
+    }
+
+    .segmented button {
+      height: 23px;
+      padding: 0 9px;
+      border: 0;
+      border-radius: 4px;
+      color: var(--text-secondary);
+      background: transparent;
+      cursor: pointer;
+      font-size: 10px;
+      font-weight: 500;
+      transition: background .12s ease, color .12s ease, box-shadow .12s ease;
+    }
+
+    .segmented button:hover { color: var(--text-primary); }
+    .segmented button.active {
+      color: var(--text-primary);
+      background: var(--bg-panel);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, .12);
+    }
+
+    .zoom-controls {
+      height: 31px;
+      display: inline-flex;
+      align-items: center;
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      background: var(--bg-panel);
+    }
+    .zoom-controls button {
+      height: 29px;
+      min-width: 32px;
+      padding: 0 8px;
+      border: 0;
+      color: var(--text-secondary);
+      background: transparent;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .zoom-controls button:hover { color: var(--blue); background: #f8fafc; }
+    .zoom-controls .reset-button {
+      min-width: 52px;
+      border-right: 1px solid var(--border-subtle);
+      border-left: 1px solid var(--border-subtle);
+      font-size: 9px;
+      font-weight: 500;
+    }
+
+    #workspace {
+      width: 100%;
+      height: calc(100vh - 56px);
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 72fr) minmax(320px, 28fr);
+    }
+
+    #canvas-pane {
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+      position: relative;
+      background-color: var(--bg-app);
+      background-image: radial-gradient(#e2e8f0 .8px, transparent .8px);
+      background-size: 20px 20px;
+    }
+
+    #canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+    }
+    #canvas.panning { cursor: grabbing; }
+
+    #inspector {
+      min-width: 320px;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 18px;
+      border-left: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+    }
+
+    .empty-state {
+      min-height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+    .empty-icon {
+      width: 38px;
+      height: 38px;
+      margin-bottom: 15px;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--border-subtle);
+      border-radius: 11px;
+      color: #64748b;
+      background: #f8fafc;
+      font-size: 18px;
+    }
+    .empty-state p {
+      max-width: 260px;
+      margin: 0;
+      font-size: 11px;
+      line-height: 1.7;
+    }
+
+    .inspector-header {
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .inspector-title-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .inspector-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .category-badge {
+      flex: 0 0 auto;
+      padding: 4px 7px;
+      border: 1px solid #dbeafe;
+      border-radius: 999px;
+      color: #1d4ed8;
+      background: #eff6ff;
+      font-size: 9px;
+      font-weight: 600;
+    }
+    .node-address {
+      display: block;
+      margin-top: 7px;
+      color: var(--text-muted);
+      font: 10px var(--mono);
+    }
+    .inspector-section { margin-top: 17px; }
+    .section-label {
+      margin: 0 0 8px;
+      color: var(--text-secondary);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: .075em;
+      text-transform: uppercase;
+    }
+    .code-card {
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      background: #f8fafc;
+    }
+    .code-card-header {
+      padding: 6px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      font-size: 8px;
+      font-weight: 600;
+      letter-spacing: .06em;
+      text-transform: uppercase;
+    }
+    .code-card code {
+      padding: 10px;
+      display: block;
+      color: #334155;
+      font: 10px/1.65 var(--mono);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .code-card.source code { color: #075985; background: #f0f9ff; }
+    .code-card.ir { border-color: #1e293b; background: #0f172a; }
+    .code-card.ir .code-card-header {
+      border-bottom-color: #334155;
+      color: #94a3b8;
+      background: #1e293b;
+    }
+    .code-card.ir code { color: #e2e8f0; background: #0f172a; }
+    .compiler-note {
+      padding: 10px 11px;
+      border: 1px solid #bfdbfe;
+      border-radius: 7px;
+      color: #334155;
+      background: #eff6ff;
+      font-size: 10px;
+      line-height: 1.65;
+    }
+    .dependency-columns {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .dependency-list {
+      min-width: 0;
+      padding: 0;
+      margin: 0;
+      list-style: none;
+    }
+    .dependency-list li + li { margin-top: 5px; }
+    .dependency-link {
+      width: 100%;
+      min-width: 0;
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      color: var(--text-primary);
+      background: var(--bg-panel);
+      cursor: pointer;
+      text-align: left;
+    }
+    .dependency-link:hover { border-color: #93c5fd; background: #eff6ff; }
+    .dependency-link .dependency-name {
+      width: 100%;
+      overflow: hidden;
+      color: var(--text-secondary);
+      font-size: 9px;
+      font-weight: 500;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dependency-link .dependency-meta {
+      color: var(--text-muted);
+      font: 8px var(--mono);
+    }
+    .dependency-empty { color: var(--text-muted); font-size: 9px; }
+
+    .graph-edge {
+      fill: none;
+      stroke-width: 1.75px;
+      cursor: pointer;
+      transition: opacity .12s ease, stroke-width .12s ease;
+      vector-effect: non-scaling-stroke;
+    }
+    .graph-edge.def-use { stroke: #2563eb; }
+    .graph-edge.memory { stroke: #e11d48; stroke-dasharray: 5 4; }
+    .graph-edge.rooted { stroke: #94a3b8; stroke-width: 1.25px; }
+    .graph-edge.hidden { opacity: .035; pointer-events: none; }
+    .graph-edge.dimmed { opacity: .15; }
+    .graph-edge.highlighted { opacity: 1; stroke-width: 2.5px; }
+    .graph-node { cursor: pointer; }
+    .graph-node .node-card {
+      fill: #fff;
+      stroke: #cbd5e1;
+      stroke-width: 1px;
+      filter: drop-shadow(0 1px 3px rgba(15, 23, 42, .08));
+    }
+    .graph-node .node-stripe { fill: #0ea5e9; }
+    .graph-node.multi-instruction .node-stripe { fill: #8b5cf6; }
+    .graph-node.root-node .node-card { fill: #1e293b; stroke: #0f172a; }
+    .graph-node .node-address-svg { fill: #94a3b8; font: 9px var(--mono); }
+    .graph-node .node-kind-svg { fill: #64748b; font: 8px Inter, sans-serif; font-weight: 600; }
+    .graph-node .node-label-svg { fill: #0f172a; font: 11px var(--mono); }
+    .graph-node.single-instruction .node-kind-svg { fill: #0369a1; }
+    .graph-node.multi-instruction .node-kind-svg { fill: #7e22ce; }
+    .graph-node.root-node .node-address-svg { fill: #94a3b8; }
+    .graph-node.root-node .node-kind-svg { fill: #cbd5e1; }
+    .graph-node.root-node .node-label-svg { fill: #f8fafc; font-weight: 500; }
+    .graph-node.selected .node-card {
+      fill: #eff6ff;
+      stroke: #2563eb;
+      stroke-width: 2px;
+      filter: drop-shadow(0 0 3px rgba(37, 99, 235, .2));
+    }
+    .graph-node.selected .node-label-svg { fill: #1e3a8a; }
+    .pi-group > .group-boundary {
+      fill: rgba(59, 130, 246, .05);
+      stroke: #3b82f6;
+      stroke-width: 1.5px;
+      stroke-dasharray: 6 4;
+    }
+    .pi-group.selected > .group-boundary {
+      stroke-width: 2.5px;
+      filter: drop-shadow(0 0 3px rgba(37, 99, 235, .2));
+    }
+    .group-pill { fill: #dbeafe; stroke: none; }
+    .group-pill-text { fill: #1d4ed8; font: 600 9px Inter, sans-serif; }
+    .group-address { fill: #64748b; font: 9px var(--mono); }
+    #layoutStatus {
+      position: absolute;
+      bottom: 12px;
+      left: 14px;
+      padding: 5px 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, .9);
+      font: 9px var(--mono);
+      pointer-events: none;
+    }
+    #layoutStatus.error { color: #be123c; border-color: #fecdd3; }
+    .arrow-legend {
+      width: 286px;
+      position: absolute;
+      bottom: 40px;
+      left: 14px;
+      padding: 10px 12px 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: rgba(255, 255, 255, .96);
+      box-shadow: 0 4px 14px rgba(15, 23, 42, .08);
+    }
+    .arrow-legend table { width: 100%; border-collapse: collapse; }
+    .arrow-legend caption {
+      padding-bottom: 7px;
+      color: var(--text-primary);
+      font-size: 9px;
+      font-weight: 700;
+      text-align: left;
+    }
+    .arrow-legend thead th {
+      padding: 4px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      font-size: 8px;
+      font-weight: 600;
+      text-align: left;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+    }
+    .arrow-legend tbody th,
+    .arrow-legend tbody td {
+      padding: 5px 0 2px;
+      color: var(--text-secondary);
+      font-size: 8px;
+      font-weight: 400;
+      text-align: left;
+      vertical-align: middle;
+    }
+    .arrow-legend tbody th { width: 92px; color: var(--text-primary); font-weight: 600; white-space: nowrap; }
+    .arrow-swatch {
+      width: 20px;
+      margin-right: 7px;
+      display: inline-block;
+      position: relative;
+      border-top: 2px solid currentColor;
+      vertical-align: middle;
+    }
+    .arrow-swatch::after {
+      width: 0;
+      height: 0;
+      position: absolute;
+      top: -4px;
+      right: -1px;
+      border-top: 3px solid transparent;
+      border-bottom: 3px solid transparent;
+      border-left: 5px solid currentColor;
+      content: "";
+    }
+    .arrow-swatch.def-use { color: #2563eb; }
+    .arrow-swatch.memory { color: #e11d48; border-top-style: dashed; }
+    .arrow-swatch.rooted { color: #94a3b8; border-top-width: 1px; }
+
+    @media (max-width: 1240px) {
+      .topbar { gap: 10px; padding: 0 12px; }
+      .title-area { min-width: auto; gap: 10px; }
+      h1 { font-size: 12px; }
+      .legend-pills { gap: 3px; }
+      .legend-pill { padding: 0 6px; font-size: 8px; }
+      .toolbar { gap: 6px; }
+      .segmented button { padding: 0 7px; font-size: 9px; }
+    }
+
+    @media (max-width: 980px) {
+      .topbar { height: auto; min-height: 56px; padding: 8px 12px; flex-wrap: wrap; }
+      .title-area { flex: 1; }
+      .toolbar { width: 100%; justify-content: space-between; }
+      #workspace { height: calc(100vh - 98px); grid-template-columns: minmax(0, 1fr) minmax(320px, 38%); }
+    }
+
+    @media (max-width: 700px) {
+      body { overflow: auto; }
+      .topbar { gap: 7px; }
+      .title-area { flex-wrap: wrap; }
+      .legend-pills { display: none; }
+      .toolbar { overflow-x: auto; justify-content: flex-start; padding-bottom: 2px; }
+      #workspace {
+        height: auto;
+        min-height: calc(100vh - 91px);
+        display: flex;
+        flex-direction: column;
+      }
+      #canvas-pane { height: 62vh; min-height: 420px; }
+      .arrow-legend { bottom: 12px; left: 10px; width: min(286px, calc(100% - 20px)); }
+      #inspector {
+        min-width: 0;
+        min-height: 320px;
+        overflow: visible;
+        border-top: 1px solid var(--border-subtle);
+        border-left: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-area">
+      <h1>LLVM Data Dependence Graph — compute()</h1>
+      <div class="legend-pills" aria-label="Edge legend">
+        <span class="legend-pill"><i class="legend-line def-use"></i>def-use</span>
+        <span class="legend-pill"><i class="legend-line memory"></i>memory</span>
+        <span class="legend-pill"><i class="legend-line rooted"></i>rooted</span>
+      </div>
+    </div>
+    <div class="toolbar" aria-label="Graph controls">
+      <div class="segmented" id="edgeFilter" role="group" aria-label="Filter edges">
+        <button type="button" class="active" data-filter="all" aria-pressed="true">All Edges</button>
+        <button type="button" data-filter="def-use" aria-pressed="false">Def-Use Only</button>
+        <button type="button" data-filter="memory" aria-pressed="false">Memory Only</button>
+      </div>
+      <div class="segmented" id="labelMode" role="group" aria-label="Node label mode">
+        <button type="button" class="active" data-label="c" aria-pressed="true">C Source</button>
+        <button type="button" data-label="ir" aria-pressed="false">LLVM IR</button>
+      </div>
+      <div class="zoom-controls" role="group" aria-label="Zoom controls">
+        <button id="zoomOut" type="button" aria-label="Zoom out">−</button>
+        <button id="resetZoom" class="reset-button" type="button">Reset</button>
+        <button id="zoomIn" type="button" aria-label="Zoom in">+</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="workspace">
+    <section id="canvas-pane" aria-label="Interactive dependency graph canvas">
+      <svg id="canvas" role="img" aria-label="LLVM data dependence graph">
+        <defs>
+          <marker id="arrowhead-def-use" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"></path>
+          </marker>
+          <marker id="arrowhead-memory" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#e11d48"></path>
+          </marker>
+          <marker id="arrowhead-rooted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#94a3b8"></path>
+          </marker>
+        </defs>
+        <g id="viewport"></g>
+      </svg>
+      <section class="arrow-legend" aria-label="Arrow color meanings">
+        <table>
+          <caption>Arrow color key</caption>
+          <thead>
+            <tr><th scope="col">Arrow</th><th scope="col">Meaning</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><span class="arrow-swatch def-use"></span>Def-use</th>
+              <td>SSA register value flow</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="arrow-swatch memory"></span>Memory</th>
+              <td>Load/store or loop-carried hazard</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="arrow-swatch rooted"></span>Rooted</th>
+              <td>Function-entry structure</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+      <div id="layoutStatus" role="status">Preparing graph…</div>
+    </section>
+    <aside id="inspector" aria-live="polite">
+      <div class="empty-state">
+        <div class="empty-icon" aria-hidden="true">⌘</div>
+        <p>Click any node or pi-block to inspect its LLVM IR, C mapping, and dependency edges.</p>
+      </div>
+    </aside>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/elkjs@0.9.3/lib/elk.bundled.js"></script>
+  <script src="./graph.js"></script>
+</body>
+</html>

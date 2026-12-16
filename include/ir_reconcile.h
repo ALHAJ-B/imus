@@ -47,4 +47,14 @@ int ir_reconcile_symbols(IR* ir);
  */
 int ir_resolve_calls(IR* ir, const TUTable* tu_table);
 
+/*
+ * Resolve IR_TYPE_REFERENCE_EXPR entities to their target variable, parameter,
+ * enum-constant, or function declarations/definitions using block-scoped LCRS
+ * lexical containment and TU-aware file-scope visibility.
+ * - Populates ref_entity->definition_id when a visible binding is established.
+ * - Leaves unresolved external identifiers with definition_id == IR_INVALID_ID.
+ * Returns the number of newly resolved reference expressions, or -1 on error.
+ */
+int ir_resolve_references(IR* ir, const TUTable* tu_table);
+
 #endif /* IR_RECONCILE_H */

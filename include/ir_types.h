@@ -32,7 +32,9 @@ typedef enum {
     IR_TYPE_SWITCH_STMT,
     IR_TYPE_CASE_STMT,
     IR_TYPE_DEFAULT_STMT,
-    IR_TYPE_LOOP_STMT,             /* for / while / do-while */
+    IR_TYPE_FOR_STMT,
+    IR_TYPE_WHILE_STMT,
+    IR_TYPE_DO_WHILE_STMT,
     IR_TYPE_RETURN_STMT,
     IR_TYPE_BREAK_STMT,
     IR_TYPE_CONTINUE_STMT,
@@ -50,6 +52,9 @@ typedef enum {
     IR_TYPE_MEMBER_EXPR,            /* struct.field or ptr->field */
     IR_TYPE_INDEX_EXPR,             /* array[index] */
     IR_TYPE_ASSIGNMENT_EXPR,
+    IR_TYPE_CONDITIONAL_EXPR,       /* cond ? then_expr : else_expr */
+    IR_TYPE_SIZEOF_EXPR,            /* sizeof(...) / _Alignof(...) (unevaluated operand) */
+    IR_TYPE_INIT_LIST_EXPR,         /* { ... } aggregate initializer list */
 
     /* Preprocessor & comments */
     IR_TYPE_COMMENT,

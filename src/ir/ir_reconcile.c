@@ -545,3 +545,191 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
 
     return edges_added;
 }
+
+static bool is_lexical_scope_container(IRType type) {
+    switch (type) {
+        case IR_TYPE_COMPOUND_STMT:
+        case IR_TYPE_FOR_STMT:
+        case IR_TYPE_FUNCTION_DEF:
+        case IR_TYPE_TRANSLATION_UNIT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static EntityID find_enum_member_in_scope(const IR* ir, EntityID scope_id, const char* name) {
+    EntityID child = ir_get_first_child(ir, scope_id);
+    while (child != IR_INVALID_ID) {
+        const IREntity* ent = ir_get_entity_const(ir, child);
+        if (ent != NULL && ent->type == IR_TYPE_ENUM_DEF) {
+            EntityID mem = ir_get_first_child(ir, child);
+            while (mem != IR_INVALID_ID) {
+                const IREntity* m_ent = ir_get_entity_const(ir, mem);
+                if (m_ent != NULL &&
+                    m_ent->type == IR_TYPE_ENUM_MEMBER &&
+                    m_ent->name != NULL &&
+                    strcmp(m_ent->name, name) == 0) {
+                    return mem;
+                }
+                mem = ir_get_next_sibling(ir, mem);
+            }
+        }
+        child = ir_get_next_sibling(ir, child);
+    }
+    return IR_INVALID_ID;
+}
+
+static EntityID resolve_reference_in_ir(
+    const IR* ir,
+    const TUTable* tu_table,
+    const IREntity* ref_ent
+) {
+    if (ir == NULL || ref_ent == NULL || ref_ent->name == NULL || ref_ent->name[0] == '\0') {
+        return IR_INVALID_ID;
+    }
+
+    uint64_t ref_byte = ref_ent->source_range.start_byte;
+    EntityID cur_id = ref_ent->parent_id;
+    const IREntity* tu_owner = NULL;
+    size_t guard = 0;
+    size_t total = ir_entity_count(ir);
+
+    /* 1. Climb enclosing lexical scopes (innermost block -> function -> translation unit) */
+    while (cur_id != IR_INVALID_ID && guard <= total) {
+        const IREntity* scope = ir_get_entity_const(ir, cur_id);
+        if (scope == NULL) {
+            break;
+        }
+
+        if (scope->type == IR_TYPE_TRANSLATION_UNIT) {
+            tu_owner = scope;
+            break;
+        }
+
+        if (is_lexical_scope_container(scope->type)) {
+            EntityID best_local = IR_INVALID_ID;
+            uint64_t best_byte = 0;
+
+            EntityID child = ir_get_first_child(ir, cur_id);
+            while (child != IR_INVALID_ID) {
+                const IREntity* cand = ir_get_entity_const(ir, child);
+                if (cand != NULL &&
+                    cand->name != NULL &&
+                    strcmp(cand->name, ref_ent->name) == 0 &&
+                    (cand->type == IR_TYPE_VARIABLE ||
+                     cand->type == IR_TYPE_PARAMETER ||
+                     cand->type == IR_TYPE_FUNCTION_DECL) &&
+                    cand->source_range.start_byte <= ref_byte) {
+                    if (best_local == IR_INVALID_ID || cand->source_range.start_byte >= best_byte) {
+                        best_local = cand->id;
+                        best_byte = cand->source_range.start_byte;
+                    }
+                }
+                child = ir_get_next_sibling(ir, child);
+            }
+
+            if (best_local != IR_INVALID_ID) {
+                const IREntity* local_ent = ir_get_entity_const(ir, best_local);
+                EntityID resolved = resolve_definition(ir, local_ent);
+                return resolved != IR_INVALID_ID ? resolved : best_local;
+            }
+
+            EntityID enum_mem = find_enum_member_in_scope(ir, cur_id, ref_ent->name);
+            if (enum_mem != IR_INVALID_ID) {
+                return enum_mem;
+            }
+        }
+
+        cur_id = scope->parent_id;
+        guard++;
+    }
+
+    const IREntity* anchor = tu_owner != NULL ? tu_owner : ref_ent;
+
+    /* 2. File-scope / same-TU definitions & declarations */
+    EntityID same_tu_decl = IR_INVALID_ID;
+    for (EntityID id = 1; id <= (EntityID)total; id++) {
+        const IREntity* cand = ir_get_entity_const(ir, id);
+        if (cand == NULL) {
+            continue;
+        }
+
+        if (cand->type == IR_TYPE_ENUM_MEMBER &&
+            cand->name != NULL &&
+            strcmp(cand->name, ref_ent->name) == 0 &&
+            entities_share_tu(tu_table, anchor, cand)) {
+            return cand->id;
+        }
+
+        if ((cand->type == IR_TYPE_GLOBAL_VARIABLE ||
+             cand->type == IR_TYPE_FUNCTION_DEF ||
+             cand->type == IR_TYPE_FUNCTION_DECL) &&
+            cand->name != NULL &&
+            strcmp(cand->name, ref_ent->name) == 0 &&
+            entities_share_tu(tu_table, anchor, cand)) {
+            EntityID resolved = resolve_definition(ir, cand);
+            if (resolved != IR_INVALID_ID) {
+                return resolved;
+            }
+            if (cand->type == IR_TYPE_GLOBAL_VARIABLE || cand->type == IR_TYPE_FUNCTION_DEF) {
+                return cand->id;
+            }
+            same_tu_decl = cand->id;
+        }
+    }
+
+    /* 3. Cross-file unique external global/function definition (respecting static linkage) */
+    EntityID ext_def = IR_INVALID_ID;
+    size_t ext_matches = 0;
+    for (EntityID id = 1; id <= (EntityID)total; id++) {
+        const IREntity* cand = ir_get_entity_const(ir, id);
+        if (cand == NULL ||
+            (cand->type != IR_TYPE_GLOBAL_VARIABLE && cand->type != IR_TYPE_FUNCTION_DEF) ||
+            cand->name == NULL ||
+            strcmp(cand->name, ref_ent->name) != 0) {
+            continue;
+        }
+        if (cand->linkage == IR_LINKAGE_INTERNAL ||
+            cand->linkage == IR_LINKAGE_NONE ||
+            cand->linkage == IR_LINKAGE_INVALID) {
+            continue;
+        }
+        EntityID target = resolve_definition(ir, cand);
+        if (target == IR_INVALID_ID) {
+            target = cand->id;
+        }
+        if (ext_def != target) {
+            ext_def = target;
+            ext_matches++;
+        }
+    }
+    if (ext_matches == 1) {
+        return ext_def;
+    }
+
+    return same_tu_decl;
+}
+
+int ir_resolve_references(IR* ir, const TUTable* tu_table) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    size_t count = ir_entity_count(ir);
+    int resolved_count = 0;
+
+    for (EntityID id = 1; id <= (EntityID)count; id++) {
+        IREntity* ent = ir_get_entity(ir, id);
+        if (ent == NULL || ent->type != IR_TYPE_REFERENCE_EXPR) {
+            continue;
+        }
+        EntityID target_id = resolve_reference_in_ir(ir, tu_table, ent);
+        if (target_id != IR_INVALID_ID) {
+            ent->definition_id = target_id;
+            resolved_count++;
+        }
+    }
+
+    return resolved_count;
+}

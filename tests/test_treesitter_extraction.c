@@ -5,6 +5,8 @@
 
 #include "ir.h"
 #include "frontend.h"
+#include "cfg/cfg.h"
+#include "dfg/dfg.h"
 
 static const char* ir_type_to_str(IRType type) {
     switch (type) {
@@ -19,11 +21,81 @@ static const char* ir_type_to_str(IRType type) {
         case IR_TYPE_TYPEDEF:          return "TYPEDEF";
         case IR_TYPE_ENUM_DEF:         return "ENUM_DEF";
         case IR_TYPE_ENUM_MEMBER:      return "ENUM_MEMBER";
-        case IR_TYPE_LOOP_STMT:        return "LOOP_STMT";
+        case IR_TYPE_COMPOUND_STMT:    return "COMPOUND_STMT";
+        case IR_TYPE_FOR_STMT:         return "FOR_STMT";
+        case IR_TYPE_WHILE_STMT:       return "WHILE_STMT";
+        case IR_TYPE_DO_WHILE_STMT:    return "DO_WHILE_STMT";
         case IR_TYPE_IF_STMT:          return "IF_STMT";
+        case IR_TYPE_SWITCH_STMT:      return "SWITCH_STMT";
+        case IR_TYPE_CASE_STMT:        return "CASE_STMT";
+        case IR_TYPE_DEFAULT_STMT:     return "DEFAULT_STMT";
+        case IR_TYPE_RETURN_STMT:      return "RETURN_STMT";
+        case IR_TYPE_BREAK_STMT:       return "BREAK_STMT";
+        case IR_TYPE_CONTINUE_STMT:    return "CONTINUE_STMT";
+        case IR_TYPE_GOTO_STMT:        return "GOTO_STMT";
+        case IR_TYPE_LABEL_STMT:       return "LABEL_STMT";
+        case IR_TYPE_ASSIGNMENT_EXPR:  return "ASSIGNMENT_EXPR";
+        case IR_TYPE_BINARY_EXPR:      return "BINARY_EXPR";
+        case IR_TYPE_UNARY_EXPR:       return "UNARY_EXPR";
+        case IR_TYPE_REFERENCE_EXPR:   return "REFERENCE_EXPR";
+        case IR_TYPE_LITERAL:          return "LITERAL";
         case IR_TYPE_CALL_EXPR:        return "CALL_EXPR";
+        case IR_TYPE_MEMBER_EXPR:      return "MEMBER_EXPR";
+        case IR_TYPE_INDEX_EXPR:       return "INDEX_EXPR";
+        case IR_TYPE_CAST_EXPR:        return "CAST_EXPR";
+        case IR_TYPE_CONDITIONAL_EXPR: return "CONDITIONAL_EXPR";
+        case IR_TYPE_SIZEOF_EXPR:      return "SIZEOF_EXPR";
+        case IR_TYPE_INIT_LIST_EXPR:   return "INIT_LIST_EXPR";
         default:                       return "UNKNOWN";
     }
+}
+
+static const char* ir_role_to_str(IRChildRole role) {
+    switch (role) {
+        case IR_ROLE_NONE:         return "NONE";
+        case IR_ROLE_INIT:         return "INIT";
+        case IR_ROLE_CONDITION:    return "CONDITION";
+        case IR_ROLE_UPDATE:       return "UPDATE";
+        case IR_ROLE_BODY:         return "BODY";
+        case IR_ROLE_THEN:         return "THEN";
+        case IR_ROLE_ELSE:         return "ELSE";
+        case IR_ROLE_CASE_VALUE:   return "CASE_VALUE";
+        case IR_ROLE_RETURN_VALUE: return "RETURN_VALUE";
+        case IR_ROLE_LHS:          return "LHS";
+        case IR_ROLE_RHS:          return "RHS";
+        case IR_ROLE_OPERAND:      return "OPERAND";
+        case IR_ROLE_POSTFIX_OPERAND: return "POSTFIX_OPERAND";
+        case IR_ROLE_CALLEE:       return "CALLEE";
+        case IR_ROLE_ARG:          return "ARG";
+        case IR_ROLE_MEMBER_BASE:  return "MEMBER_BASE";
+        case IR_ROLE_DEREF_BASE:   return "DEREF_BASE";
+        case IR_ROLE_UNKNOWN:      return "UNKNOWN";
+        default:                   return "INVALID";
+    }
+}
+
+static EntityID find_child_with_role(const IR* ir, EntityID parent_id, IRChildRole role) {
+    EntityID c = ir_get_first_child(ir, parent_id);
+    while (c != IR_INVALID_ID) {
+        const IREntity* e = ir_get_entity_const(ir, c);
+        if (e != NULL && e->role == role) {
+            return c;
+        }
+        c = ir_get_next_sibling(ir, c);
+    }
+    return IR_INVALID_ID;
+}
+
+static EntityID find_child_of_type(const IR* ir, EntityID parent_id, IRType type) {
+    EntityID c = ir_get_first_child(ir, parent_id);
+    while (c != IR_INVALID_ID) {
+        const IREntity* e = ir_get_entity_const(ir, c);
+        if (e != NULL && e->type == type) {
+            return c;
+        }
+        c = ir_get_next_sibling(ir, c);
+    }
+    return IR_INVALID_ID;
 }
 
 static void print_entity_tree(const IR* ir, EntityID entity_id, int depth) {
@@ -34,9 +106,10 @@ static void print_entity_tree(const IR* ir, EntityID entity_id, int depth) {
         printf("  ");
     }
 
-    printf("├── [%s] name: '%s' (id: %llu, parent: %llu, bytes: [%llu, %llu))\n",
+    printf("├── [%s] name: '%s' role: %s (id: %llu, parent: %llu, bytes: [%llu, %llu))\n",
            ir_type_to_str(e->type),
            e->name ? e->name : "<anonymous>",
+           ir_role_to_str(e->role),
            (unsigned long long)e->id,
            (unsigned long long)e->parent_id,
            (unsigned long long)e->source_range.start_byte,
@@ -148,8 +221,33 @@ int main(int argc, char** argv) {
         assert(reset_type->as.function_info.param_count == 0);
         assert_builtin_type(ir, reset_type->as.function_info.return_type, BUILTIN_VOID);
 
-        /* reset(void) should have 0 parameters */
-        assert(ir_get_first_child(ir, reset_fn) == IR_INVALID_ID);
+        /* reset(void) should have 0 parameters and 1 assignment statement (`global_count = 0;`) */
+        assert(find_child_of_type(ir, reset_fn, IR_TYPE_PARAMETER) == IR_INVALID_ID);
+        EntityID reset_assign = find_child_of_type(ir, reset_fn, IR_TYPE_ASSIGNMENT_EXPR);
+        assert(reset_assign != IR_INVALID_ID);
+        assert(strcmp(ir_get_entity_const(ir, reset_assign)->name, "=") == 0);
+        assert(ir_get_entity_const(ir, reset_assign)->role == IR_ROLE_NONE);
+
+        EntityID add_ret = find_child_of_type(ir, add_fn, IR_TYPE_RETURN_STMT);
+        assert(add_ret != IR_INVALID_ID);
+        EntityID add_ret_val = find_child_with_role(ir, add_ret, IR_ROLE_RETURN_VALUE);
+        assert(add_ret_val != IR_INVALID_ID);
+        assert(ir_get_entity_const(ir, add_ret_val)->type == IR_TYPE_REFERENCE_EXPR);
+        assert(strcmp(ir_get_entity_const(ir, add_ret_val)->name, "result") == 0);
+
+        CFGTable* b_cfgs = cfg_table_create();
+        DFGTable* b_dfgs = dfg_table_create();
+        assert(cfg_table_build_from_ir(b_cfgs, ir) == 2);
+        assert(dfg_table_build_from_ir(b_dfgs, ir, b_cfgs) == 2);
+        const DFG* add_dfg = dfg_table_get_for_function(b_dfgs, add_fn);
+        const DFG* rst_dfg = dfg_table_get_for_function(b_dfgs, reset_fn);
+        assert(add_dfg != NULL && add_dfg->status == DFG_STATUS_COMPLETE);
+        assert(dfg_validate(add_dfg, ir, cfg_table_get_for_function(b_cfgs, add_fn), NULL) == 0);
+        assert(rst_dfg != NULL && rst_dfg->status == DFG_STATUS_COMPLETE);
+        assert(dfg_validate(rst_dfg, ir, cfg_table_get_for_function(b_cfgs, reset_fn), NULL) == 0);
+        assert(dfg_is_variable_memory_tracked(rst_dfg, glob) == true);
+        dfg_table_destroy(b_dfgs);
+        cfg_table_destroy(b_cfgs);
 
         printf("All basic.c assertions passed!\n");
     }
@@ -342,6 +440,190 @@ int main(int argc, char** argv) {
         ir_destroy(call_ir);
 
         printf("All structures.c assertions passed!\n");
+    }
+
+    if (strstr(fixture_path, "control_flow.c") != NULL) {
+        printf("\nRunning assertions for control_flow.c...\n");
+        EntityID fn_id = find_entity_of_type(ir, "classify_and_accumulate", IR_TYPE_FUNCTION_DEF);
+        assert(fn_id != IR_INVALID_ID);
+
+        EntityID for_id = find_child_of_type(ir, fn_id, IR_TYPE_FOR_STMT);
+        assert(for_id != IR_INVALID_ID);
+        assert(ir_get_entity_const(ir, for_id)->role == IR_ROLE_NONE);
+
+        EntityID init_id = find_child_with_role(ir, for_id, IR_ROLE_INIT);
+        EntityID cond_id = find_child_with_role(ir, for_id, IR_ROLE_CONDITION);
+        EntityID upd_id  = find_child_with_role(ir, for_id, IR_ROLE_UPDATE);
+        EntityID body_id = find_child_with_role(ir, for_id, IR_ROLE_BODY);
+        assert(init_id != IR_INVALID_ID && cond_id != IR_INVALID_ID);
+        assert(upd_id != IR_INVALID_ID && body_id != IR_INVALID_ID);
+        assert(ir_get_entity_const(ir, init_id)->type == IR_TYPE_VARIABLE);
+        assert(strcmp(ir_get_entity_const(ir, init_id)->name, "i") == 0);
+        assert(ir_get_entity_const(ir, cond_id)->type == IR_TYPE_BINARY_EXPR);
+        assert(strcmp(ir_get_entity_const(ir, cond_id)->name, "<") == 0);
+        assert(ir_get_entity_const(ir, upd_id)->type == IR_TYPE_UNARY_EXPR);
+        assert(strcmp(ir_get_entity_const(ir, upd_id)->name, "++") == 0);
+        assert(ir_get_entity_const(ir, body_id)->type == IR_TYPE_COMPOUND_STMT);
+
+        EntityID current_var = ir_find_entity_by_name(ir, "current", body_id);
+        assert(current_var != IR_INVALID_ID);
+        assert(ir_get_entity_const(ir, current_var)->role == IR_ROLE_NONE);
+
+        EntityID outer_if = find_child_of_type(ir, body_id, IR_TYPE_IF_STMT);
+        assert(outer_if != IR_INVALID_ID);
+        EntityID outer_cond = find_child_with_role(ir, outer_if, IR_ROLE_CONDITION);
+        EntityID outer_then = find_child_with_role(ir, outer_if, IR_ROLE_THEN);
+        EntityID outer_else = find_child_with_role(ir, outer_if, IR_ROLE_ELSE);
+        assert(outer_cond != IR_INVALID_ID && outer_then != IR_INVALID_ID && outer_else != IR_INVALID_ID);
+        assert(strcmp(ir_get_entity_const(ir, outer_cond)->name, ">") == 0);
+        assert(ir_get_entity_const(ir, outer_then)->type == IR_TYPE_COMPOUND_STMT);
+        assert(find_child_of_type(ir, outer_then, IR_TYPE_ASSIGNMENT_EXPR) != IR_INVALID_ID);
+        assert(ir_get_entity_const(ir, outer_else)->type == IR_TYPE_IF_STMT);
+
+        EntityID inner_then = find_child_with_role(ir, outer_else, IR_ROLE_THEN);
+        EntityID inner_else = find_child_with_role(ir, outer_else, IR_ROLE_ELSE);
+        assert(inner_then != IR_INVALID_ID && inner_else != IR_INVALID_ID);
+        assert(find_child_of_type(ir, inner_then, IR_TYPE_CONTINUE_STMT) != IR_INVALID_ID);
+        assert(find_child_of_type(ir, inner_else, IR_TYPE_ASSIGNMENT_EXPR) != IR_INVALID_ID);
+
+        EntityID ret_id = find_child_of_type(ir, fn_id, IR_TYPE_RETURN_STMT);
+        assert(ret_id != IR_INVALID_ID);
+        EntityID ret_val = find_child_with_role(ir, ret_id, IR_ROLE_RETURN_VALUE);
+        assert(ret_val != IR_INVALID_ID);
+        assert(strcmp(ir_get_entity_const(ir, ret_val)->name, "total") == 0);
+
+        /* Verify end-to-end CFG construction & continue -> for-update wiring on control_flow.c */
+        CFG* fn_cfg = cfg_build_function(ir, fn_id);
+        assert(fn_cfg != NULL);
+        assert(fn_cfg->status == CFG_STATUS_COMPLETE);
+        assert(cfg_validate(fn_cfg, ir, NULL) == 0);
+        assert(cfg_has_unreturned_exit_path(fn_cfg) == false);
+        EntityID cont_id = find_child_of_type(ir, inner_then, IR_TYPE_CONTINUE_STMT);
+        BasicBlockID bb_cont = cfg_find_block_for_entity(fn_cfg, ir, cont_id);
+        BasicBlockID bb_upd = cfg_find_block_for_entity(fn_cfg, ir, upd_id);
+        assert(bb_cont != BB_INVALID_ID && bb_upd != BB_INVALID_ID);
+        assert(cfg_block_get_successor(fn_cfg, bb_cont, 0, NULL) == bb_upd);
+
+        DFG* fn_dfg = dfg_build_function(ir, fn_id, fn_cfg);
+        assert(fn_dfg != NULL && fn_dfg->status == DFG_STATUS_COMPLETE);
+        assert(dfg_validate(fn_dfg, ir, fn_cfg, NULL) == 0);
+        size_t phi_nodes = 0;
+        for (size_t k = 0; k < dfg_node_count(fn_dfg); k++) {
+            if (dfg_get_node(fn_dfg, (DFGNodeID)(k + 1))->op == DFG_OP_PHI) {
+                phi_nodes++;
+            }
+        }
+        assert(phi_nodes >= 2);
+        dfg_destroy(fn_dfg);
+        cfg_destroy(fn_cfg);
+
+        printf("All control_flow.c assertions passed!\n");
+    }
+
+    if (strstr(fixture_path, "jumps_and_loops.c") != NULL) {
+        printf("\nRunning assertions for jumps_and_loops.c...\n");
+        EntityID test_fn = find_entity_of_type(ir, "test_blocks", IR_TYPE_FUNCTION_DEF);
+        assert(test_fn != IR_INVALID_ID);
+
+        EntityID if_id = find_child_of_type(ir, test_fn, IR_TYPE_IF_STMT);
+        assert(if_id != IR_INVALID_ID);
+        EntityID then_blk = find_child_with_role(ir, if_id, IR_ROLE_THEN);
+        EntityID else_blk = find_child_with_role(ir, if_id, IR_ROLE_ELSE);
+        assert(then_blk != IR_INVALID_ID && else_blk != IR_INVALID_ID);
+
+        EntityID first_dec = ir_get_first_child(ir, then_blk);
+        assert(first_dec != IR_INVALID_ID && ir_get_entity_const(ir, first_dec)->type == IR_TYPE_UNARY_EXPR);
+        assert(strcmp(ir_get_entity_const(ir, first_dec)->name, "--") == 0);
+        EntityID second_dec = ir_get_next_sibling(ir, first_dec);
+        assert(second_dec != IR_INVALID_ID && ir_get_entity_const(ir, second_dec)->type == IR_TYPE_UNARY_EXPR);
+        assert(strcmp(ir_get_entity_const(ir, second_dec)->name, "--") == 0);
+        assert(ir_get_next_sibling(ir, second_dec) == IR_INVALID_ID);
+
+        EntityID after_if = ir_get_next_sibling(ir, if_id);
+        assert(after_if != IR_INVALID_ID);
+        assert(ir_get_entity_const(ir, after_if)->type == IR_TYPE_ASSIGNMENT_EXPR);
+        assert(strcmp(ir_get_entity_const(ir, after_if)->name, "=") == 0);
+
+        EntityID disp_fn = find_entity_of_type(ir, "dispatch_and_loop", IR_TYPE_FUNCTION_DEF);
+        assert(disp_fn != IR_INVALID_ID);
+
+        EntityID while_id = find_child_of_type(ir, disp_fn, IR_TYPE_WHILE_STMT);
+        assert(while_id != IR_INVALID_ID);
+        assert(find_child_with_role(ir, while_id, IR_ROLE_CONDITION) != IR_INVALID_ID);
+        EntityID while_body = find_child_with_role(ir, while_id, IR_ROLE_BODY);
+        assert(while_body != IR_INVALID_ID);
+        EntityID while_if = find_child_of_type(ir, while_body, IR_TYPE_IF_STMT);
+        assert(while_if != IR_INVALID_ID);
+        assert(find_child_of_type(ir, find_child_with_role(ir, while_if, IR_ROLE_THEN), IR_TYPE_BREAK_STMT) != IR_INVALID_ID);
+
+        EntityID do_id = find_child_of_type(ir, disp_fn, IR_TYPE_DO_WHILE_STMT);
+        assert(do_id != IR_INVALID_ID);
+        EntityID do_first = ir_get_first_child(ir, do_id);
+        assert(do_first != IR_INVALID_ID && ir_get_entity_const(ir, do_first)->role == IR_ROLE_BODY);
+        EntityID do_second = ir_get_next_sibling(ir, do_first);
+        assert(do_second != IR_INVALID_ID && ir_get_entity_const(ir, do_second)->role == IR_ROLE_CONDITION);
+
+        EntityID sparse_for = find_child_of_type(ir, disp_fn, IR_TYPE_FOR_STMT);
+        assert(sparse_for != IR_INVALID_ID);
+        assert(find_child_with_role(ir, sparse_for, IR_ROLE_INIT) == IR_INVALID_ID);
+        assert(find_child_with_role(ir, sparse_for, IR_ROLE_UPDATE) == IR_INVALID_ID);
+        assert(find_child_with_role(ir, sparse_for, IR_ROLE_CONDITION) != IR_INVALID_ID);
+        assert(find_child_with_role(ir, sparse_for, IR_ROLE_BODY) != IR_INVALID_ID);
+
+        EntityID sw_id = find_child_of_type(ir, disp_fn, IR_TYPE_SWITCH_STMT);
+        assert(sw_id != IR_INVALID_ID);
+        EntityID sw_cond = find_child_with_role(ir, sw_id, IR_ROLE_CONDITION);
+        EntityID sw_body = find_child_with_role(ir, sw_id, IR_ROLE_BODY);
+        assert(sw_cond != IR_INVALID_ID && strcmp(ir_get_entity_const(ir, sw_cond)->name, "mode") == 0);
+        assert(sw_body != IR_INVALID_ID && ir_get_entity_const(ir, sw_body)->type == IR_TYPE_COMPOUND_STMT);
+
+        size_t case_count = 0, default_count = 0, break_count = 0, goto_count = 0;
+        for (EntityID c = ir_get_first_child(ir, sw_body); c != IR_INVALID_ID; c = ir_get_next_sibling(ir, c)) {
+            const IREntity* ce = ir_get_entity_const(ir, c);
+            if (ce->type == IR_TYPE_CASE_STMT) {
+                case_count++;
+                EntityID cv = find_child_with_role(ir, c, IR_ROLE_CASE_VALUE);
+                assert(cv != IR_INVALID_ID && ir_get_entity_const(ir, cv)->type == IR_TYPE_LITERAL);
+            } else if (ce->type == IR_TYPE_DEFAULT_STMT) {
+                default_count++;
+            } else if (ce->type == IR_TYPE_BREAK_STMT) {
+                break_count++;
+            } else if (ce->type == IR_TYPE_GOTO_STMT) {
+                goto_count++;
+                assert(ce->name != NULL && strcmp(ce->name, "fail_cleanup") == 0);
+            }
+        }
+        assert(case_count == 2 && default_count == 1 && break_count == 1 && goto_count == 1);
+
+        EntityID lbl_id = find_child_of_type(ir, disp_fn, IR_TYPE_LABEL_STMT);
+        assert(lbl_id != IR_INVALID_ID);
+        assert(strcmp(ir_get_entity_const(ir, lbl_id)->name, "fail_cleanup") == 0);
+        EntityID lbl_body = find_child_with_role(ir, lbl_id, IR_ROLE_BODY);
+        assert(lbl_body != IR_INVALID_ID && ir_get_entity_const(ir, lbl_body)->type == IR_TYPE_ASSIGNMENT_EXPR);
+
+        /* Verify end-to-end CFG construction on test_blocks & dispatch_and_loop */
+        CFGTable* cfgs = cfg_table_create();
+        assert(cfgs != NULL);
+        assert(cfg_table_build_from_ir(cfgs, ir) == 2);
+
+        const CFG* tb_cfg = cfg_table_get_for_function(cfgs, test_fn);
+        assert(tb_cfg != NULL && cfg_validate(tb_cfg, ir, NULL) == 0);
+        assert(cfg_find_block_for_entity(tb_cfg, ir, first_dec) ==
+               cfg_find_block_for_entity(tb_cfg, ir, second_dec));
+        assert(cfg_find_block_for_entity(tb_cfg, ir, after_if) !=
+               cfg_find_block_for_entity(tb_cfg, ir, first_dec));
+        assert(cfg_has_unreturned_exit_path(tb_cfg) == true);
+
+        const CFG* dl_cfg = cfg_table_get_for_function(cfgs, disp_fn);
+        assert(dl_cfg != NULL && dl_cfg->status == CFG_STATUS_COMPLETE);
+        CFGValidationResult dl_vres;
+        assert(cfg_validate(dl_cfg, ir, &dl_vres) == 0);
+        assert(dl_vres.unresolved_edge_count == 0);
+        assert(dl_vres.unreachable_block_count == 0);
+        assert(cfg_has_unreturned_exit_path(dl_cfg) == false);
+        cfg_table_destroy(cfgs);
+
+        printf("All jumps_and_loops.c assertions passed!\n");
     }
 
     ir_destroy(ir);

@@ -353,12 +353,6 @@ int ir_remove_entity(IR* ir, EntityID id) {
         ir_extension_set_destroy(entity->extensions);
         entity->extensions = NULL;
     }
-    if (entity->relations.data != NULL) {
-        free(entity->relations.data);
-        entity->relations.data = NULL;
-        entity->relations.count = 0;
-        entity->relations.capacity = 0;
-    }
     free(entity->relations.data);
     entity->relations.data = NULL;
     entity->relations.count = 0;
@@ -374,6 +368,7 @@ int ir_remove_entity(IR* ir, EntityID id) {
     entity->linkage = IR_LINKAGE_INVALID;
     entity->storage_class = IR_STORAGE_INVALID;
     entity->storage_duration = IR_DURATION_INVALID;
+    entity->role = IR_ROLE_INVALID;
 
     return 0;
 }
@@ -641,4 +636,12 @@ int ir_set_entity_storage_duration(IR* ir, EntityID entity_id, IRStorageDuration
     }
 
     return ir_entity_set_storage_duration(ir_get_entity(ir, entity_id), storage_duration);
+}
+
+int ir_set_entity_role(IR* ir, EntityID entity_id, IRChildRole role) {
+    if (ir == NULL) {
+        return -1;
+    }
+
+    return ir_entity_set_role(ir_get_entity(ir, entity_id), role);
 }

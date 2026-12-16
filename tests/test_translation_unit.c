@@ -39,7 +39,9 @@ static SymbolScopeKind derive_v1_lexical_scope(
 
     if (parent->type == IR_TYPE_FUNCTION_DEF ||
         parent->type == IR_TYPE_FUNCTION_DECL ||
-        parent->type == IR_TYPE_LOOP_STMT ||
+        parent->type == IR_TYPE_FOR_STMT ||
+        parent->type == IR_TYPE_WHILE_STMT ||
+        parent->type == IR_TYPE_DO_WHILE_STMT ||
         parent->type == IR_TYPE_IF_STMT ||
         parent->type == IR_TYPE_SWITCH_STMT ||
         parent->type == IR_TYPE_COMPOUND_STMT) {

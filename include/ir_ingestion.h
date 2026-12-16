@@ -19,7 +19,18 @@ typedef struct {
   const char* const* clang_args;    /* Optional compiler arguments for Clang frontend */
   int num_clang_args;
   TUTable* tu_table;                /* Optional external TUTable populated during ingestion */
+  const char* const* excluded_directory_names;
+  size_t excluded_directory_count;
 } IRIngestionConfig;
+
+typedef struct {
+  size_t discovered_files;
+  size_t ingested_files;
+  size_t failed_files;
+  bool input_complete;
+  bool postprocessing_complete;
+  bool complete;
+} IRIngestionReport;
 
 /*
  * Build default ingestion configuration for `frontend` (auto_reconcile = true,
@@ -30,12 +41,25 @@ IRIngestionConfig ir_ingestion_default_config(FrontendKind frontend);
 /*
  * Ingest all .h and .c files under `project_root` using explicit configuration.
  * Files are ordered deterministically (.h headers before .c translation units).
- * Returns the number of successfully ingested files, or -1 on error.
+ * Returns the number of successfully ingested files, or -1 if discovery,
+ * parsing, or post-processing fails. Incomplete input is never reconciled.
  */
 int ir_ingest_directory_ex(
     IR* ir,
     const char* project_root,
     const IRIngestionConfig* config
+);
+
+/*
+ * Like ir_ingest_directory_ex(), but fills `report` on success or failure.
+ * A report with complete == false must not be presented as a full project
+ * analysis. Failed files are reported to stderr with their paths.
+ */
+int ir_ingest_directory_report(
+    IR* ir,
+    const char* project_root,
+    const IRIngestionConfig* config,
+    IRIngestionReport* report
 );
 
 /*

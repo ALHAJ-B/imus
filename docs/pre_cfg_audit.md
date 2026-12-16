@@ -9,13 +9,20 @@
 
 The repository now has a solid ID-based IR container, per-IR `TypeTable` with canonical typedef/function unwrapping, `TUTable` (`libtu.a`), semantic linkage/storage enrichment, configurable directory ingestion with automatic cross-file symbol reconciliation, and `IR_EDGE_CALL` call-graph edge generation.
 
-However, **before implementing intraprocedural CFG (and later DFG/PDG)**, there are **5 critical frontend/IR structural blockers** (Section 2) that would otherwise prevent accurate basic-block splitting and branch/jump wiring, followed by **architectural alignment decisions** (Section 3) and **code/schema cleanup items** (Section 4).
+> **Status Update (Phase 1 & Phase 2 Complete):**
+> - **Phase 1 (Core IR Schema)** and **Phase 2 (Frontend Control-Flow, Jump, Clause Role & Statement Expression Extraction)** are **COMPLETE**. All 5 frontend/IR structural blockers in **Section 2** below (plus the `control_flow.c` / `jumps_and_loops.c` test wiring in §4.3.1 and duplicate `free()` cleanup in §4.1.4) have been resolved across both Clang and Tree-sitter frontends.
+> - **Phase 3 (Independent `CFG` Subsystem — Section 3.1)** remains intentionally deferred pending final CFG design review.
 
 ---
 
-## 2. Critical Blockers Before Starting CFG Construction
+## 2. Critical Blockers Before Starting CFG Construction (Resolved in Phase 1 & Phase 2)
 
-Although `include/ir_types.h` already defines statement and expression `IRType`s (`IR_TYPE_RETURN_STMT`, `IR_TYPE_BREAK_STMT`, `IR_TYPE_CONTINUE_STMT`, `IR_TYPE_GOTO_STMT`, `IR_TYPE_LABEL_STMT`, `IR_TYPE_CASE_STMT`, `IR_TYPE_DEFAULT_STMT`, `IR_TYPE_COMPOUND_STMT`, `IR_TYPE_EXPR_STMT`, `IR_TYPE_ASSIGNMENT_EXPR`), **neither frontend currently extracts most of them**.
+All items in §2.1–§2.5 have been resolved:
+- `IR_TYPE_LOOP_STMT` was replaced by `IR_TYPE_FOR_STMT`, `IR_TYPE_WHILE_STMT`, and `IR_TYPE_DO_WHILE_STMT` in `include/ir_types.h`.
+- `IRChildRole` (`IR_ROLE_INVALID = 0`, `IR_ROLE_NONE`, `IR_ROLE_INIT`, `IR_ROLE_CONDITION`, `IR_ROLE_UPDATE`, `IR_ROLE_BODY`, `IR_ROLE_THEN`, `IR_ROLE_ELSE`, `IR_ROLE_CASE_VALUE`, `IR_ROLE_RETURN_VALUE`, `IR_ROLE_UNKNOWN`) was added to `include/ir_base.h` and `IREntity.role` (defaulting to `IR_ROLE_UNKNOWN` on `ir_entity_init()` and enriched via `ir_set_entity_role()`).
+- Both `frontend_clang.c` and `frontend_treesitter.c` now extract nested `COMPOUND_STMT`, `FOR_STMT` (with `;` token slot disambiguation for omitted clauses), `WHILE_STMT`, `DO_WHILE_STMT`, `IF_STMT`, `SWITCH_STMT`, `CASE_STMT`, `DEFAULT_STMT`, `RETURN_STMT`, `BREAK_STMT`, `CONTINUE_STMT`, `GOTO_STMT`, `LABEL_STMT`, and statement/clause root expressions (`ASSIGNMENT_EXPR`, `BINARY_EXPR`, `UNARY_EXPR`, `REFERENCE_EXPR`, `LITERAL`, `MEMBER_EXPR`, `INDEX_EXPR`, `CAST_EXPR`) with full `IRChildRole` parity.
+
+*(Original pre-Phase-1/2 findings preserved below for historical context.)*
 
 ### 2.1 Missing Control-Flow Terminators & Jump Statements (`HIGH — Blocks CFG`)
 - **Where:** `src/analysis/frontend_clang.c` (`clang_ast_visitor`), `src/analysis/frontend_treesitter.c` (`ts_walk_cst`).

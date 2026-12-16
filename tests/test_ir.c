@@ -51,20 +51,25 @@ int main(void) {
     assert(IR_LINKAGE_INVALID == 0);
     assert(IR_STORAGE_INVALID == 0);
     assert(IR_DURATION_INVALID == 0);
+    assert(IR_ROLE_INVALID == 0);
     assert(IR_LINKAGE_UNKNOWN != IR_LINKAGE_NONE);
     assert(IR_STORAGE_UNKNOWN != IR_STORAGE_NONE);
     assert(IR_DURATION_UNKNOWN != IR_DURATION_NONE);
+    assert(IR_ROLE_UNKNOWN != IR_ROLE_NONE);
 
     IREntity* tu_entity = ir_get_entity(ir, tu_id);
     assert(tu_entity->linkage == IR_LINKAGE_UNKNOWN);
     assert(tu_entity->storage_class == IR_STORAGE_UNKNOWN);
     assert(tu_entity->storage_duration == IR_DURATION_UNKNOWN);
+    assert(tu_entity->role == IR_ROLE_UNKNOWN);
     assert(ir_entity_get_linkage(tu_entity) == IR_LINKAGE_UNKNOWN);
     assert(ir_entity_get_storage_class(tu_entity) == IR_STORAGE_UNKNOWN);
     assert(ir_entity_get_storage_duration(tu_entity) == IR_DURATION_UNKNOWN);
+    assert(ir_entity_get_role(tu_entity) == IR_ROLE_UNKNOWN);
     assert(ir_entity_get_linkage(NULL) == IR_LINKAGE_INVALID);
     assert(ir_entity_get_storage_class(NULL) == IR_STORAGE_INVALID);
     assert(ir_entity_get_storage_duration(NULL) == IR_DURATION_INVALID);
+    assert(ir_entity_get_role(NULL) == IR_ROLE_INVALID);
 
     /* Direct ir_entity_init also defaults semantic fields to *_UNKNOWN */
     IREntity standalone_entity;
@@ -119,6 +124,17 @@ int main(void) {
     assert(ir_set_entity_storage_duration(ir, 9999, IR_DURATION_AUTOMATIC) == -1);
     assert(ir_entity_set_storage_duration(NULL, IR_DURATION_AUTOMATIC) == -1);
     assert(ir_entity_get_storage_duration(tu_entity) == IR_DURATION_NONE);
+
+    assert(ir_set_entity_role(ir, tu_id, IR_ROLE_CONDITION) == 0);
+    assert(ir_entity_get_role(tu_entity) == IR_ROLE_CONDITION);
+    assert(ir_set_entity_role(ir, tu_id, IR_ROLE_NONE) == 0);
+    assert(ir_entity_get_role(tu_entity) == IR_ROLE_NONE);
+    assert(ir_set_entity_role(ir, tu_id, IR_ROLE_INVALID) == -1);
+    assert(ir_set_entity_role(ir, tu_id, (IRChildRole)99) == -1);
+    assert(ir_set_entity_role(NULL, tu_id, IR_ROLE_BODY) == -1);
+    assert(ir_set_entity_role(ir, 9999, IR_ROLE_BODY) == -1);
+    assert(ir_entity_set_role(NULL, IR_ROLE_BODY) == -1);
+    assert(ir_entity_get_role(tu_entity) == IR_ROLE_NONE);
 
     /* Type IDs are owned by this IR and retain typedef identity. */
     TypeTable* types = ir_get_type_table(ir);

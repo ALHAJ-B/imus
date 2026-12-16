@@ -88,6 +88,29 @@ typedef enum {
 
 } IRStorageDuration;
 
+typedef enum {
+  IR_ROLE_INVALID = 0,
+  IR_ROLE_NONE = 1,          /* Ordinary sequential item / declaration / member */
+  IR_ROLE_INIT,              /* Variable initializer or for-loop initializer clause */
+  IR_ROLE_CONDITION,         /* if / while / do-while / for / switch / ternary condition */
+  IR_ROLE_UPDATE,            /* for-loop increment / update clause */
+  IR_ROLE_BODY,              /* loop, switch, or label body */
+  IR_ROLE_THEN,              /* if or ternary true-branch (consequence) */
+  IR_ROLE_ELSE,              /* if or ternary false-branch (alternative) */
+  IR_ROLE_CASE_VALUE,        /* switch case constant expression */
+  IR_ROLE_RETURN_VALUE,      /* return value expression */
+  IR_ROLE_LHS,               /* Assignment, binary, or subscript left/base operand (slot 0) */
+  IR_ROLE_RHS,               /* Assignment, binary, or subscript right/index operand (slot 1) */
+  IR_ROLE_OPERAND,           /* Prefix unary or cast operand */
+  IR_ROLE_POSTFIX_OPERAND,   /* Postfix ++ / -- operand */
+  IR_ROLE_CALLEE,            /* Function-call target expression */
+  IR_ROLE_ARG,               /* Ordered call argument or initializer-list element */
+  IR_ROLE_MEMBER_BASE,       /* Direct struct/union `.` base expression */
+  IR_ROLE_DEREF_BASE,        /* Indirect pointer `->` base expression */
+  IR_ROLE_UNKNOWN            /* Unestablished / error-recovery role */
+
+} IRChildRole;
+
 typedef struct{
   EdgeID id;
   EntityID source_id;

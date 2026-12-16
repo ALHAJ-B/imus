@@ -58,6 +58,7 @@ void ir_entity_init(
     entity->linkage = IR_LINKAGE_UNKNOWN;
     entity->storage_class = IR_STORAGE_UNKNOWN;
     entity->storage_duration = IR_DURATION_UNKNOWN;
+    entity->role = IR_ROLE_UNKNOWN;
 
     /* Extensions start empty until explicitly attached */
     entity->extensions = NULL;
@@ -198,6 +199,50 @@ IRStorageDuration ir_entity_get_storage_duration(const IREntity* entity) {
     }
 
     return entity->storage_duration;
+}
+
+static int is_valid_child_role(IRChildRole role) {
+    switch (role) {
+        case IR_ROLE_NONE:
+        case IR_ROLE_INIT:
+        case IR_ROLE_CONDITION:
+        case IR_ROLE_UPDATE:
+        case IR_ROLE_BODY:
+        case IR_ROLE_THEN:
+        case IR_ROLE_ELSE:
+        case IR_ROLE_CASE_VALUE:
+        case IR_ROLE_RETURN_VALUE:
+        case IR_ROLE_LHS:
+        case IR_ROLE_RHS:
+        case IR_ROLE_OPERAND:
+        case IR_ROLE_POSTFIX_OPERAND:
+        case IR_ROLE_CALLEE:
+        case IR_ROLE_ARG:
+        case IR_ROLE_MEMBER_BASE:
+        case IR_ROLE_DEREF_BASE:
+        case IR_ROLE_UNKNOWN:
+            return 1;
+        case IR_ROLE_INVALID:
+        default:
+            return 0;
+    }
+}
+
+int ir_entity_set_role(IREntity* entity, IRChildRole role) {
+    if (entity == NULL || !is_valid_child_role(role)) {
+        return -1;
+    }
+
+    entity->role = role;
+    return 0;
+}
+
+IRChildRole ir_entity_get_role(const IREntity* entity) {
+    if (entity == NULL) {
+        return IR_ROLE_INVALID;
+    }
+
+    return entity->role;
 }
 
 /*

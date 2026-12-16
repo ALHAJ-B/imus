@@ -1,6 +1,6 @@
-#include "ir_ingestion.h"
-#include "ir.h"
-#include "frontend.h"
+#include "../../include/ir_ingestion.h"
+#include "../../include/ir.h"
+#include "../../include/frontend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,16 +83,26 @@ static int compare_ingestion_paths(const void* a, const void* b) {
     return strcmp(path_a, path_b);
 }
 
+static bool is_excluded_directory(
+    const char* name,
+    const IRIngestionConfig* config
+) {
+    for (size_t i = 0; i < config->excluded_directory_count; i++) {
+        if (strcmp(name, config->excluded_directory_names[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int collect_project_files(
     const char* dir_path,
-    bool is_root,
+    const IRIngestionConfig* config,
     IngestionFileList* out_files
 ) {
     DIR* directory = opendir(dir_path);
     if (!directory) {
-        if (is_root) {
-            perror("opendir");
-        }
+        perror(dir_path);
         return -1;
     }
 
@@ -117,17 +127,24 @@ static int collect_project_files(
         char full_path[1024];
         int ret = snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, entry->d_name);
         if (ret < 0 || (size_t)ret >= sizeof(full_path)) {
-            continue;
+            fprintf(stderr, "ingestion: path is too long: %s/%s\n", dir_path, entry->d_name);
+            closedir(directory);
+            return -1;
         }
 
         struct stat st;
         if (stat(full_path, &st) != 0) {
-            continue;
+            perror(full_path);
+            closedir(directory);
+            return -1;
         }
 
         if (S_ISDIR(st.st_mode)) {
-            /* Subdirectory open errors are ignored symmetrically with previous behavior */
-            (void)collect_project_files(full_path, false, out_files);
+            if (!is_excluded_directory(entry->d_name, config) &&
+                collect_project_files(full_path, config, out_files) != 0) {
+                closedir(directory);
+                return -1;
+            }
         } else if (S_ISREG(st.st_mode) && is_c_or_h_file(entry->d_name)) {
             if (file_list_append(out_files, full_path) != 0) {
                 closedir(directory);
@@ -148,16 +165,22 @@ IRIngestionConfig ir_ingestion_default_config(FrontendKind frontend) {
         .reconcile_config = ir_reconcile_default_config(),
         .clang_args = NULL,
         .num_clang_args = 0,
-        .tu_table = NULL
+        .tu_table = NULL,
+        .excluded_directory_names = NULL,
+        .excluded_directory_count = 0
     };
     return cfg;
 }
 
-int ir_ingest_directory_ex(
+int ir_ingest_directory_report(
     IR* ir,
     const char* project_root,
-    const IRIngestionConfig* config
+    const IRIngestionConfig* config,
+    IRIngestionReport* report
 ) {
+    if (report != NULL) {
+        *report = (IRIngestionReport){0};
+    }
     if (ir == NULL || project_root == NULL || config == NULL) {
         return -1;
     }
@@ -165,15 +188,29 @@ int ir_ingest_directory_ex(
         return -1;
     }
     if (config->num_clang_args < 0 ||
-        (config->num_clang_args > 0 && config->clang_args == NULL)) {
+        (config->num_clang_args > 0 && config->clang_args == NULL) ||
+        (config->excluded_directory_count > 0 &&
+            config->excluded_directory_names == NULL)) {
         return -1;
+    }
+    for (size_t i = 0; i < config->excluded_directory_count; i++) {
+        if (config->excluded_directory_names[i] == NULL) {
+            return -1;
+        }
     }
 
     /* Stage 1: Discover all candidate files and order .h headers before .c sources */
     IngestionFileList files = {0};
-    if (collect_project_files(project_root, true, &files) != 0) {
+    if (collect_project_files(project_root, config, &files) != 0) {
+        if (report != NULL) {
+            report->discovered_files = files.count;
+            report->failed_files = 1;
+        }
         file_list_destroy(&files);
         return -1;
+    }
+    if (report != NULL) {
+        report->discovered_files = files.count;
     }
 
     if (files.count > 1) {
@@ -193,11 +230,14 @@ int ir_ingest_directory_ex(
         : IR_PROV_TREE_SITTER;
 
     /* Stage 2: Parse each file into IR (interning TypeIDs & enriching linkage) and record TU memberships */
-    int files_ingested = 0;
+    size_t files_ingested = 0;
+    size_t files_failed = 0;
     for (size_t i = 0; i < files.count; i++) {
         const char* full_path = files.paths[i];
         FileID fid = ir_register_file(ir, full_path);
         if (fid == IR_INVALID_FILE_ID) {
+            fprintf(stderr, "ingestion: could not register '%s'\n", full_path);
+            files_failed++;
             continue;
         }
 
@@ -215,50 +255,109 @@ int ir_ingest_directory_ex(
             parse_res = parse_c_treesitter_file(ir, fid, full_path);
         }
 
-        if (parse_res == 0) {
-            files_ingested++;
+        size_t entities_after = ir_entity_count(ir);
+        bool file_complete = parse_res == 0;
+        bool found_translation_unit = false;
+        for (EntityID eid = (EntityID)(entities_before + 1);
+             file_complete && eid <= entities_after;
+             eid++) {
+            const IREntity* entity = ir_get_entity_const(ir, eid);
+            if (entity != NULL &&
+                entity->type == IR_TYPE_TRANSLATION_UNIT &&
+                entity->source_range.file_id == fid) {
+                found_translation_unit = true;
+                if (entity->status != IR_STATUS_VALID) {
+                    file_complete = false;
+                }
+            }
+        }
+        if (!found_translation_unit) {
+            file_complete = false;
+        }
 
-            if (active_tus != NULL && is_c_source_file(full_path)) {
-                TranslationUnitID tu_id = tu_table_register(
-                    active_tus,
-                    fid,
-                    provenance,
-                    config->clang_args,
-                    config->num_clang_args > 0 ? (size_t)config->num_clang_args : 0
-                );
-                if (tu_id != TU_INVALID_ID) {
-                    size_t entities_after = ir_entity_count(ir);
-                    for (EntityID eid = (EntityID)(entities_before + 1); eid <= entities_after; eid++) {
-                        if (ir_get_entity_const(ir, eid) != NULL) {
-                            (void)tu_table_add_entity(active_tus, tu_id, eid);
-                        }
+        if (file_complete && active_tus != NULL && is_c_source_file(full_path)) {
+            TranslationUnitID tu_id = tu_table_register(
+                active_tus,
+                fid,
+                provenance,
+                config->clang_args,
+                config->num_clang_args > 0 ? (size_t)config->num_clang_args : 0
+            );
+            if (tu_id == TU_INVALID_ID) {
+                file_complete = false;
+            } else {
+                for (EntityID eid = (EntityID)(entities_before + 1);
+                     eid <= entities_after;
+                     eid++) {
+                    if (ir_get_entity_const(ir, eid) != NULL &&
+                        tu_table_add_entity(active_tus, tu_id, eid) != 0) {
+                        file_complete = false;
+                        break;
                     }
                 }
             }
         }
-    }
 
-    /* Stage 3: Automatic cross-file symbol reconciliation */
-    if (config->auto_reconcile && files_ingested > 0) {
-        if (ir_reconcile_symbols_ex(ir, active_tus, &config->reconcile_config) < 0) {
-            tu_table_destroy(owned_tus);
-            file_list_destroy(&files);
-            return -1;
+        if (file_complete) {
+            files_ingested++;
+        } else {
+            fprintf(
+                stderr,
+                "ingestion: incomplete or failed parse for '%s'\n",
+                full_path
+            );
+            files_failed++;
         }
     }
 
-    /* Stage 4: Post-reconciliation call-site resolution */
-    if (config->auto_resolve_calls && files_ingested > 0) {
+    if (report != NULL) {
+        report->ingested_files = files_ingested;
+        report->failed_files = files_failed;
+        report->input_complete = files_failed == 0;
+    }
+
+    /* Never reconcile symbols or calls against a partial project. */
+    if (files_failed != 0) {
+        tu_table_destroy(owned_tus);
+        file_list_destroy(&files);
+        return -1;
+    }
+
+    /* Stage 3: Automatic cross-file symbol reconciliation */
+    bool postprocessing_complete = true;
+    if (config->auto_reconcile && files_ingested > 0) {
+        if (ir_reconcile_symbols_ex(ir, active_tus, &config->reconcile_config) < 0) {
+            postprocessing_complete = false;
+        }
+    }
+
+    /* Stage 4: Post-reconciliation call-site & lexical reference resolution */
+    if (postprocessing_complete && config->auto_resolve_calls && files_ingested > 0) {
         if (ir_resolve_calls(ir, active_tus) < 0) {
-            tu_table_destroy(owned_tus);
-            file_list_destroy(&files);
-            return -1;
+            postprocessing_complete = false;
+        }
+    }
+    if (postprocessing_complete && config->auto_reconcile && files_ingested > 0) {
+        if (ir_resolve_references(ir, active_tus) < 0) {
+            postprocessing_complete = false;
         }
     }
 
     tu_table_destroy(owned_tus);
     file_list_destroy(&files);
-    return files_ingested;
+    if (report != NULL) {
+        report->postprocessing_complete = postprocessing_complete;
+        report->complete = postprocessing_complete;
+    }
+    return postprocessing_complete ? (int)files_ingested : -1;
+}
+
+int ir_ingest_directory_ex(
+    IR* ir,
+    const char* project_root,
+    const IRIngestionConfig* config
+) {
+    return ir_ingest_directory_report(ir, project_root, config, NULL);
 }
 
 int ir_ingest_directory(IR* ir, const char* project_root, FrontendKind frontend) {
