@@ -1,29 +1,64 @@
+ifeq ($(origin CC),default)
+CC = clang
+endif
 CC ?= clang
 CFLAGS ?= -Wall -Wextra -Wpedantic -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -g -Iinclude
+DEPFLAGS ?= -MMD -MP
 AR ?= ar
 ARFLAGS ?= rcs
 
-BUILD_DIR ?= build
 SRC_DIR ?= src
 INC_DIR ?= include
 
-# Detect OS (macOS vs Linux/Alpine)
+# Detect OS (macOS vs Linux/Alpine) and separate default BUILD_DIR to prevent
+# Mach-O / ELF archive collisions when sharing the workspace with a Linux VM.
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
+    BUILD_DIR ?= build
     LLVM_PREFIX ?= $(shell brew --prefix llvm 2>/dev/null || echo /opt/homebrew/opt/llvm)
+    BREW_PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
+    CLANG_DRIVER ?= $(if $(wildcard $(LLVM_PREFIX)/bin/clang),$(LLVM_PREFIX)/bin/clang,$(CC))
+    CLANG_RESOURCE_DIR ?= $(shell $(CLANG_DRIVER) -print-resource-dir 2>/dev/null)
+    MACOS_SDK_PATH ?= $(shell xcrun --show-sdk-path 2>/dev/null)
     CLANG_CFLAGS ?= -I$(LLVM_PREFIX)/include
     CLANG_LDFLAGS ?= -L$(LLVM_PREFIX)/lib -lclang
-    TS_CFLAGS ?=
-    TS_LDFLAGS ?= -ltree-sitter -ltree-sitter-c
+    ifneq ($(and $(wildcard $(BREW_PREFIX)/include/tree_sitter/api.h),$(wildcard $(BREW_PREFIX)/lib/libtree-sitter-c.*)),)
+        HAS_TREESITTER ?= 1
+        TS_CFLAGS ?= -I$(BREW_PREFIX)/include
+        TS_LDFLAGS ?= -L$(BREW_PREFIX)/lib -ltree-sitter -ltree-sitter-c
+    else
+        HAS_TREESITTER ?= 0
+        TS_CFLAGS ?=
+        TS_LDFLAGS ?=
+    endif
+    CLANG_BUILTIN_DEFS = $(if $(CLANG_RESOURCE_DIR),-DIMUS_CLANG_RESOURCE_DIR=\"$(CLANG_RESOURCE_DIR)\",) \
+                         $(if $(MACOS_SDK_PATH),-DIMUS_CLANG_SYSROOT=\"$(MACOS_SDK_PATH)\",)
+    HOST_EXTRA_INCLUDES = $(CLANG_CFLAGS) $(TS_CFLAGS) $(if $(wildcard $(BREW_PREFIX)/include),-I$(BREW_PREFIX)/include,)
 else
     # Linux (Alpine / musl / Debian)
+    BUILD_DIR ?= build-lima
+    HAS_TREESITTER ?= 1
     LLVM_CONFIG ?= llvm-config
     LLVM_INCLUDEDIR := $(shell $(LLVM_CONFIG) --includedir 2>/dev/null)
     LLVM_LIBDIR := $(shell $(LLVM_CONFIG) --libdir 2>/dev/null)
+    CLANG_DRIVER ?= $(CC)
+    CLANG_RESOURCE_DIR ?= $(shell $(CLANG_DRIVER) -print-resource-dir 2>/dev/null)
     CLANG_CFLAGS ?= $(if $(LLVM_INCLUDEDIR),-I$(LLVM_INCLUDEDIR),)
     CLANG_LDFLAGS ?= $(if $(LLVM_LIBDIR),-L$(LLVM_LIBDIR) )-lclang
     TS_CFLAGS ?=
     TS_LDFLAGS ?= -ltree-sitter -ltree-sitter-c
+    CLANG_BUILTIN_DEFS = $(if $(CLANG_RESOURCE_DIR),-DIMUS_CLANG_RESOURCE_DIR=\"$(CLANG_RESOURCE_DIR)\",)
+    HOST_EXTRA_INCLUDES = $(CLANG_CFLAGS) $(TS_CFLAGS)
+endif
+
+ifeq ($(HAS_TREESITTER),1)
+    INGESTION_FRONTEND_OBJS = $(BUILD_DIR)/analysis/frontend_clang.o $(BUILD_DIR)/analysis/frontend_treesitter.o
+    INGESTION_FRONTEND_CFLAGS = $(CLANG_CFLAGS) $(TS_CFLAGS)
+    INGESTION_FRONTEND_LDFLAGS = $(CLANG_LDFLAGS) $(TS_LDFLAGS)
+else
+    INGESTION_FRONTEND_OBJS = $(BUILD_DIR)/analysis/frontend_clang.o
+    INGESTION_FRONTEND_CFLAGS = $(CLANG_CFLAGS) -DIMUS_NO_TREESITTER
+    INGESTION_FRONTEND_LDFLAGS = $(CLANG_LDFLAGS)
 endif
 
 # Core IR Sources
@@ -42,39 +77,50 @@ CFG_OBJS = $(patsubst $(SRC_DIR)/cfg/%.c,$(BUILD_DIR)/cfg/%.o,$(CFG_SRCS))
 DFG_SRCS = $(wildcard $(SRC_DIR)/dfg/*.c)
 DFG_OBJS = $(patsubst $(SRC_DIR)/dfg/%.c,$(BUILD_DIR)/dfg/%.o,$(DFG_SRCS))
 
+# JSON Export Subsystem Sources
+EXPORT_SRCS = $(wildcard $(SRC_DIR)/export/*.c)
+EXPORT_OBJS = $(patsubst $(SRC_DIR)/export/%.c,$(BUILD_DIR)/export/%.o,$(EXPORT_SRCS))
+
 TARGET_LIB = $(BUILD_DIR)/libir.a
 TU_LIB = $(BUILD_DIR)/libtu.a
 CFG_LIB = $(BUILD_DIR)/libcfg.a
 DFG_LIB = $(BUILD_DIR)/libdfg.a
+EXPORT_LIB = $(BUILD_DIR)/libexport.a
 
-.PHONY: all clean test test_clang test_treesitter test_all test_os_programs
+.PHONY: all clean test test_pdg test_cli test_clang test_treesitter test_ingestion test_all test_os_programs test_custom
 
-all: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB)
+all: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
 
 # Object files for core IR
 $(BUILD_DIR)/ir/%.o: $(SRC_DIR)/ir/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Object files for Translation Unit subsystem
 $(BUILD_DIR)/tu/%.o: $(SRC_DIR)/tu/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Object files for CFG subsystem
 $(BUILD_DIR)/cfg/%.o: $(SRC_DIR)/cfg/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Object files for DFG subsystem
 $(BUILD_DIR)/dfg/%.o: $(SRC_DIR)/dfg/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+# Object files for JSON Export subsystem
+$(BUILD_DIR)/export/%.o: $(SRC_DIR)/export/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Static library for core IR
 $(TARGET_LIB): $(IR_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	@if [ -n "$(IR_OBJS)" ]; then \
+		rm -f $@; \
 		$(AR) $(ARFLAGS) $@ $(IR_OBJS); \
 		echo "Built $@"; \
 	else \
@@ -85,6 +131,7 @@ $(TARGET_LIB): $(IR_OBJS)
 $(TU_LIB): $(TU_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	@if [ -n "$(TU_OBJS)" ]; then \
+		rm -f $@; \
 		$(AR) $(ARFLAGS) $@ $(TU_OBJS); \
 		echo "Built $@"; \
 	else \
@@ -95,6 +142,7 @@ $(TU_LIB): $(TU_OBJS)
 $(CFG_LIB): $(CFG_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	@if [ -n "$(CFG_OBJS)" ]; then \
+		rm -f $@; \
 		$(AR) $(ARFLAGS) $@ $(CFG_OBJS); \
 		echo "Built $@"; \
 	else \
@@ -105,20 +153,35 @@ $(CFG_LIB): $(CFG_OBJS)
 $(DFG_LIB): $(DFG_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	@if [ -n "$(DFG_OBJS)" ]; then \
+		rm -f $@; \
 		$(AR) $(ARFLAGS) $@ $(DFG_OBJS); \
 		echo "Built $@"; \
 	else \
 		echo "No DFG source files compiled yet."; \
 	fi
 
-# Core IR, Translation Unit, CFG & DFG Unit Tests (no external dependencies)
-test: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB)
+# Static library for JSON Export subsystem
+$(EXPORT_LIB): $(EXPORT_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	@if [ -n "$(EXPORT_OBJS)" ]; then \
+		rm -f $@; \
+		$(AR) $(ARFLAGS) $@ $(EXPORT_OBJS); \
+		echo "Built $@"; \
+	else \
+		echo "No Export source files compiled yet."; \
+	fi
+
+# Core IR, Translation Unit, CFG, DFG, PDG Prototype, Export & CLI Unit Tests (no external dependencies)
+test: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
 	@mkdir -p $(BUILD_DIR)/tests
 	$(CC) $(CFLAGS) tests/test_ir.c -L$(BUILD_DIR) -lir -ltu -o $(BUILD_DIR)/tests/test_ir
 	$(CC) $(CFLAGS) tests/test_type_node.c -L$(BUILD_DIR) -lir -o $(BUILD_DIR)/tests/test_type_node
 	$(CC) $(CFLAGS) tests/test_translation_unit.c $(SRC_DIR)/reconciliation/registry.c -L$(BUILD_DIR) -lir -ltu -o $(BUILD_DIR)/tests/test_translation_unit
 	$(CC) $(CFLAGS) tests/test_cfg.c -L$(BUILD_DIR) -lcfg -lir -o $(BUILD_DIR)/tests/test_cfg
 	$(CC) $(CFLAGS) tests/test_dfg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $(BUILD_DIR)/tests/test_dfg
+	$(CC) $(CFLAGS) -Iexperiments/pdg_proto experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c experiments/pdg_proto/test_pdg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $(BUILD_DIR)/tests/test_pdg
+	$(CC) $(CFLAGS) -Iexperiments/pdg_proto experiments/pdg_proto/pdg.c tests/test_export_json.c -L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu -o $(BUILD_DIR)/tests/test_export_json
+	$(CC) $(CFLAGS) -ICLI -DCLI_NO_MAIN tests/test_cli.c CLI/cli.c -o $(BUILD_DIR)/tests/test_cli
 	@echo "Running core IR unit tests..."
 	@$(BUILD_DIR)/tests/test_ir
 	@echo ""
@@ -129,11 +192,27 @@ test: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB)
 	@$(BUILD_DIR)/tests/test_cfg
 	@echo ""
 	@$(BUILD_DIR)/tests/test_dfg
+	@echo ""
+	@$(BUILD_DIR)/tests/test_pdg
+	@echo ""
+	@$(BUILD_DIR)/tests/test_export_json
+	@echo ""
+	@$(BUILD_DIR)/tests/test_cli
+
+test_pdg: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB)
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) -Iexperiments/pdg_proto experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c experiments/pdg_proto/test_pdg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $(BUILD_DIR)/tests/test_pdg
+	@$(BUILD_DIR)/tests/test_pdg
+
+test_cli:
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) -ICLI -DCLI_NO_MAIN tests/test_cli.c CLI/cli.c -o $(BUILD_DIR)/tests/test_cli
+	@$(BUILD_DIR)/tests/test_cli
 
 # Clang Frontend Object
 $(BUILD_DIR)/analysis/frontend_clang.o: $(SRC_DIR)/analysis/frontend_clang.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(CLANG_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) $(CLANG_CFLAGS) $(CLANG_BUILTIN_DEFS) -c $< -o $@
 
 # Clang Extraction Test (requires libclang)
 test_clang: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB) $(BUILD_DIR)/analysis/frontend_clang.o
@@ -153,7 +232,7 @@ test_clang: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB) $(BUILD_DIR)/analysis/frontend_c
 # Tree-sitter Frontend Object
 $(BUILD_DIR)/analysis/frontend_treesitter.o: $(SRC_DIR)/analysis/frontend_treesitter.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(TS_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) $(TS_CFLAGS) -c $< -o $@
 
 # Tree-sitter Extraction Test (requires tree-sitter & tree-sitter-c)
 test_treesitter: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB) $(BUILD_DIR)/analysis/frontend_treesitter.o
@@ -173,38 +252,40 @@ test_treesitter: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB) $(BUILD_DIR)/analysis/front
 # Ingestion Object
 $(BUILD_DIR)/analysis/ingestion.o: $(SRC_DIR)/analysis/ingestion.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(CLANG_CFLAGS) $(TS_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) $(INGESTION_FRONTEND_CFLAGS) -c $< -o $@
 
 # Multi-file Ingestion & Reconciliation Integration Test
-test_ingestion: $(TARGET_LIB) $(TU_LIB) $(BUILD_DIR)/analysis/frontend_clang.o $(BUILD_DIR)/analysis/frontend_treesitter.o $(BUILD_DIR)/analysis/ingestion.o
+test_ingestion: $(TARGET_LIB) $(TU_LIB) $(INGESTION_FRONTEND_OBJS) $(BUILD_DIR)/analysis/ingestion.o
 	@mkdir -p $(BUILD_DIR)/tests
-	$(CC) $(CFLAGS) $(CLANG_CFLAGS) $(TS_CFLAGS) tests/test_ingestion_reconciliation.c \
+	$(CC) $(CFLAGS) $(INGESTION_FRONTEND_CFLAGS) tests/test_ingestion_reconciliation.c \
 		$(BUILD_DIR)/analysis/ingestion.o \
-		$(BUILD_DIR)/analysis/frontend_clang.o \
-		$(BUILD_DIR)/analysis/frontend_treesitter.o \
-		-L$(BUILD_DIR) -lir -ltu $(CLANG_LDFLAGS) $(TS_LDFLAGS) -o $(BUILD_DIR)/tests/test_ingestion_reconciliation
+		$(INGESTION_FRONTEND_OBJS) \
+		-L$(BUILD_DIR) -lir -ltu $(INGESTION_FRONTEND_LDFLAGS) -o $(BUILD_DIR)/tests/test_ingestion_reconciliation
 	@echo "Running Multi-file Ingestion & Reconciliation integration test..."
 	@$(BUILD_DIR)/tests/test_ingestion_reconciliation
 
+ifeq ($(HAS_TREESITTER),1)
 test_all: test test_clang test_treesitter test_ingestion
+else
+test_all: test test_clang test_ingestion
+endif
 
 # C-only project integration run against the sibling os_programs repository.
+#
 OS_PROGRAMS_ROOT ?= ../../os_programs
 $(BUILD_DIR)/tests/test_os_programs_project: tests/test_os_programs_project.c \
 		experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c \
-		$(BUILD_DIR)/analysis/frontend_clang.o \
-		$(BUILD_DIR)/analysis/frontend_treesitter.o \
+		$(INGESTION_FRONTEND_OBJS) \
 		$(BUILD_DIR)/analysis/ingestion.o \
-		$(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB)
+		$(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
 	@mkdir -p $(BUILD_DIR)/tests
-	$(CC) $(CFLAGS) $(CLANG_CFLAGS) -Iexperiments/pdg_proto \
+	$(CC) $(CFLAGS) $(INGESTION_FRONTEND_CFLAGS) -Iexperiments/pdg_proto \
 		tests/test_os_programs_project.c \
 		experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c \
-		$(BUILD_DIR)/analysis/frontend_clang.o \
-		$(BUILD_DIR)/analysis/frontend_treesitter.o \
+		$(INGESTION_FRONTEND_OBJS) \
 		$(BUILD_DIR)/analysis/ingestion.o \
-		-L$(BUILD_DIR) -ldfg -lcfg -ltu -lir \
-		$(CLANG_LDFLAGS) $(TS_LDFLAGS) -o $@
+		-L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu \
+		$(INGESTION_FRONTEND_LDFLAGS) -o $@
 
 test_os_programs: $(BUILD_DIR)/tests/test_os_programs_project
 	@mkdir -p $(BUILD_DIR)/os_programs_graphs
@@ -212,6 +293,100 @@ test_os_programs: $(BUILD_DIR)/tests/test_os_programs_project
 		"$(OS_PROGRAMS_ROOT)" "$(BUILD_DIR)/os_programs_graphs"
 
 
+$(BUILD_DIR)/tests/test_custom: tests/test_custom.c \
+	experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c \
+		$(INGESTION_FRONTEND_OBJS) \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		$(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) $(INGESTION_FRONTEND_CFLAGS) -Iexperiments/pdg_proto \
+		tests/test_custom.c \
+		experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c \
+		$(INGESTION_FRONTEND_OBJS) \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		-L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu \
+		$(INGESTION_FRONTEND_LDFLAGS) -o $@
+
+DIR ?= .
+OUT ?= $(BUILD_DIR)/custom_graphs
+INCLUDES ?=
+EXTRA_CFLAGS ?=
+EXCLUDE_DIRS ?=
+STRICT ?= 0
+
+test_custom: $(BUILD_DIR)/tests/test_custom
+	@set -e; \
+	RAW_DIR="$(DIR)"; \
+	OUT_DIR="$(OUT)"; \
+	case "$$RAW_DIR" in \
+		"~") TARGET_DIR="$$HOME" ;; \
+		"~/"*) TARGET_DIR="$$HOME/$${RAW_DIR#\~/}" ;; \
+		*) TARGET_DIR="$$RAW_DIR" ;; \
+	esac; \
+	case "$$OUT_DIR" in \
+		"~") OUT_DIR="$$HOME" ;; \
+		"~/"*) OUT_DIR="$$HOME/$${OUT_DIR#\~/}" ;; \
+	esac; \
+	if [ ! -d "$$TARGET_DIR" ]; then \
+		MAC_HOME=$$(printf '%s\n' "$(CURDIR)" | awk -F/ '$$2 == "Users" && $$3 != "" { print "/Users/" $$3 }'); \
+		case "$$RAW_DIR" in \
+			"~/"*) \
+				if [ -n "$$MAC_HOME" ] && [ -d "$$MAC_HOME/$${RAW_DIR#\~/}" ]; then \
+					TARGET_DIR="$$MAC_HOME/$${RAW_DIR#\~/}"; \
+					echo "Resolved Lima/VM host path: $$TARGET_DIR"; \
+				fi ;; \
+		esac; \
+	fi; \
+	if [ ! -d "$$TARGET_DIR" ]; then \
+		echo "Error: target directory '$$TARGET_DIR' (from DIR='$$RAW_DIR') does not exist." >&2; \
+		echo "  Current working directory: $$(pwd)" >&2; \
+		echo "  Visible parent siblings (..):" >&2; \
+		ls -1 .. 2>/dev/null | sed 's/^/    ..\//' >&2 || true; \
+		echo "  Visible grandparent siblings (../..):" >&2; \
+		ls -1 ../.. 2>/dev/null | sed 's/^/    ..\/..\//' >&2 || true; \
+		exit 1; \
+	fi; \
+	if [ "$$TARGET_DIR" != "/" ]; then \
+		TARGET_DIR="$${TARGET_DIR%/}"; \
+	fi; \
+	mkdir -p "$$OUT_DIR"; \
+	set --; \
+	if [ "$(STRICT)" = "1" ]; then \
+		set -- "$$@" "--strict"; \
+	fi; \
+	for ex in $(EXCLUDE_DIRS); do \
+		set -- "$$@" "--exclude-dir=$$ex"; \
+	done; \
+	if [ -n "$(INCLUDES)" ]; then \
+		for inc in $(INCLUDES); do \
+			set -- "$$@" "$$inc"; \
+		done; \
+	else \
+		OLD_IFS="$$IFS"; \
+		IFS="$$(printf '\nx')"; IFS="$${IFS%x}"; \
+		for dir in $$(find "$$TARGET_DIR" \
+			\( ! -path "$$TARGET_DIR" \( \
+				-name '.*' -o -name 'build' -o -name 'build-*' -o -name 'CMakeFiles' \
+				-o -name 'cmake-build-*' -o -name '*.dSYM' -o -name 'tests' \
+				-o -name 'experiments' -o -name 'venv' -o -name 'node_modules' \
+				-o -name 'third_party' -o -name 'vendor' \
+			\) \) -prune -o -type d -print 2>/dev/null); do \
+			set -- "$$@" "-I$$dir"; \
+		done; \
+		IFS="$$OLD_IFS"; \
+	fi; \
+	for extra in $(HOST_EXTRA_INCLUDES) $(EXTRA_CFLAGS); do \
+		set -- "$$@" "$$extra"; \
+	done; \
+	echo "Analysing project at: $$TARGET_DIR"; \
+	echo "Output directory:     $$OUT_DIR"; \
+	$(BUILD_DIR)/tests/test_custom "$$TARGET_DIR" "$$OUT_DIR" "$$@"
+
+ALL_DEPS := $(IR_OBJS:.o=.d) $(TU_OBJS:.o=.d) $(CFG_OBJS:.o=.d) $(DFG_OBJS:.o=.d) $(EXPORT_OBJS:.o=.d) \
+	$(BUILD_DIR)/analysis/frontend_clang.d \
+	$(BUILD_DIR)/analysis/frontend_treesitter.d \
+	$(BUILD_DIR)/analysis/ingestion.d
+-include $(ALL_DEPS)
 
 clean:
 	rm -rf $(BUILD_DIR)

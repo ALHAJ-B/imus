@@ -5,11 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <string.h>
 #include <stdbool.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 typedef struct {
     char** paths;
@@ -124,7 +129,7 @@ static int collect_project_files(
             continue;
         }
 
-        char full_path[1024];
+        char full_path[PATH_MAX];
         int ret = snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, entry->d_name);
         if (ret < 0 || (size_t)ret >= sizeof(full_path)) {
             fprintf(stderr, "ingestion: path is too long: %s/%s\n", dir_path, entry->d_name);
@@ -133,10 +138,41 @@ static int collect_project_files(
         }
 
         struct stat st;
-        if (stat(full_path, &st) != 0) {
+        if (lstat(full_path, &st) != 0) {
             perror(full_path);
             closedir(directory);
             return -1;
+        }
+
+        /* Skip directory symlinks to prevent infinite recursion on symlink cycles;
+         * allow symlinks pointing directly to regular .c/.h files. Ignore non-C/H
+         * symlinks and warn-skip broken symlinks (e.g. host absolute symlinks inside a VM). */
+        if (S_ISLNK(st.st_mode)) {
+            if (!is_c_or_h_file(entry->d_name)) {
+                continue;
+            }
+            struct stat target_st;
+            if (stat(full_path, &target_st) != 0) {
+                if (errno == ENOENT || errno == ELOOP) {
+                    fprintf(
+                        stderr,
+                        "ingestion: skipping broken symlink '%s': %s\n",
+                        full_path,
+                        strerror(errno)
+                    );
+                    continue;
+                }
+                perror(full_path);
+                closedir(directory);
+                return -1;
+            }
+            if (S_ISREG(target_st.st_mode)) {
+                if (file_list_append(out_files, full_path) != 0) {
+                    closedir(directory);
+                    return -1;
+                }
+            }
+            continue;
         }
 
         if (S_ISDIR(st.st_mode)) {
@@ -220,8 +256,12 @@ int ir_ingest_directory_report(
     /* Prepare TUTable (external if supplied, temporary internal if automatic passes need TU tracking) */
     TUTable* owned_tus = NULL;
     TUTable* active_tus = config->tu_table;
-    if (active_tus == NULL && (config->auto_reconcile || config->auto_resolve_calls)) {
+    if (active_tus == NULL) {
         owned_tus = tu_table_create();
+        if (owned_tus == NULL) {
+            file_list_destroy(&files);
+            return -1;
+        }
         active_tus = owned_tus;
     }
 
@@ -252,7 +292,12 @@ int ir_ingest_directory_report(
                 config->num_clang_args
             );
         } else {
+#ifdef IMUS_NO_TREESITTER
+            fprintf(stderr, "ingestion: Tree-sitter frontend is not enabled in this build\n");
+            parse_res = -1;
+#else
             parse_res = parse_c_treesitter_file(ir, fid, full_path);
+#endif
         }
 
         size_t entities_after = ir_entity_count(ir);
@@ -314,6 +359,18 @@ int ir_ingest_directory_report(
         report->ingested_files = files_ingested;
         report->failed_files = files_failed;
         report->input_complete = files_failed == 0;
+    }
+
+    /* Resolve syntactic #include targets across all discovered project FileIDs */
+    if (file_include_table_resolve(
+            ir_get_include_table(ir),
+            ir,
+            project_root,
+            config->clang_args,
+            config->num_clang_args) < 0) {
+        tu_table_destroy(owned_tus);
+        file_list_destroy(&files);
+        return -1;
     }
 
     /* Never reconcile symbols or calls against a partial project. */

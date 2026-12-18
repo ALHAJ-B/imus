@@ -426,12 +426,141 @@ static void test_memory_aliasing_and_call_boundaries(void) {
     ir_destroy(ir);
 }
 
+static void test_cfg_pointer_points_to_fixpoint(void) {
+    IR* ir = ir_create();
+    FileID fid = ir_register_file(ir, "ptr_fixpoint.c");
+    TypeTable* tt = ir_get_type_table(ir);
+    TypeID t_int = type_table_intern_builtin(tt, BUILTIN_INT);
+    TypeID t_int_ptr = type_table_intern_pointer(tt, t_int);
+
+    EntityID tu = add_ir_node(ir, IR_TYPE_TRANSLATION_UNIT, "ptr_fixpoint.c", IR_INVALID_ID, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 0);
+
+    /*
+     * 1. Conditional pointer reassignment across branches:
+     * int branch_ptr(int cond) {
+     *     int a = 1;
+     *     int b = 2;
+     *     int *p = &a;
+     *     if (cond) { p = &b; }
+     *     *p = 99;        // MAY-alias {a, b}: must NOT strong-kill `a = 1` or `b = 2`!
+     *     return a + b;
+     * }
+     */
+    EntityID fn_branch = add_ir_node(ir, IR_TYPE_FUNCTION_DEF, "branch_ptr", tu, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 10);
+    add_ir_node(ir, IR_TYPE_PARAMETER, "cond", fn_branch, IR_ROLE_NONE, t_int, fid, 11);
+
+    EntityID va = add_ir_node(ir, IR_TYPE_VARIABLE, "a", fn_branch, IR_ROLE_NONE, t_int, fid, 12);
+    add_ir_node(ir, IR_TYPE_LITERAL, "1", va, IR_ROLE_INIT, t_int, fid, 13);
+
+    EntityID vb = add_ir_node(ir, IR_TYPE_VARIABLE, "b", fn_branch, IR_ROLE_NONE, t_int, fid, 14);
+    add_ir_node(ir, IR_TYPE_LITERAL, "2", vb, IR_ROLE_INIT, t_int, fid, 15);
+
+    EntityID vp = add_ir_node(ir, IR_TYPE_VARIABLE, "p", fn_branch, IR_ROLE_NONE, t_int_ptr, fid, 16);
+    EntityID addr_a = add_ir_node(ir, IR_TYPE_UNARY_EXPR, "&", vp, IR_ROLE_INIT, t_int_ptr, fid, 17);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "a", addr_a, IR_ROLE_OPERAND, t_int, fid, 18);
+
+    EntityID if_s = add_ir_node(ir, IR_TYPE_IF_STMT, NULL, fn_branch, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 20);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "cond", if_s, IR_ROLE_CONDITION, t_int, fid, 21);
+    EntityID then_b = add_ir_node(ir, IR_TYPE_COMPOUND_STMT, NULL, if_s, IR_ROLE_THEN, TYPE_INVALID_ID, fid, 22);
+    EntityID re_p = add_ir_node(ir, IR_TYPE_ASSIGNMENT_EXPR, "=", then_b, IR_ROLE_NONE, t_int_ptr, fid, 23);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "p", re_p, IR_ROLE_LHS, t_int_ptr, fid, 24);
+    EntityID addr_b = add_ir_node(ir, IR_TYPE_UNARY_EXPR, "&", re_p, IR_ROLE_RHS, t_int_ptr, fid, 25);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "b", addr_b, IR_ROLE_OPERAND, t_int, fid, 26);
+
+    EntityID st_p = add_ir_node(ir, IR_TYPE_ASSIGNMENT_EXPR, "=", fn_branch, IR_ROLE_NONE, t_int, fid, 30);
+    EntityID deref_p = add_ir_node(ir, IR_TYPE_UNARY_EXPR, "*", st_p, IR_ROLE_LHS, t_int, fid, 31);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "p", deref_p, IR_ROLE_OPERAND, t_int_ptr, fid, 32);
+    add_ir_node(ir, IR_TYPE_LITERAL, "99", st_p, IR_ROLE_RHS, t_int, fid, 33);
+
+    EntityID ret_s = add_ir_node(ir, IR_TYPE_RETURN_STMT, NULL, fn_branch, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 40);
+    EntityID add_ab = add_ir_node(ir, IR_TYPE_BINARY_EXPR, "+", ret_s, IR_ROLE_RETURN_VALUE, t_int, fid, 41);
+    EntityID rd_a = add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "a", add_ab, IR_ROLE_LHS, t_int, fid, 42);
+    EntityID rd_b = add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "b", add_ab, IR_ROLE_RHS, t_int, fid, 43);
+
+    CFG* cfg_branch = cfg_build_function(ir, fn_branch);
+    DFG* dfg_branch = dfg_build_function(ir, fn_branch, cfg_branch);
+    assert(cfg_branch != NULL && dfg_branch != NULL);
+    assert(dfg_validate(dfg_branch, ir, cfg_branch, NULL) == 0);
+
+    DFGNodeID n_init_a = find_dfg_node_by_ir(dfg_branch, DFG_OP_STORE, va);
+    DFGNodeID n_init_b = find_dfg_node_by_ir(dfg_branch, DFG_OP_STORE, vb);
+    DFGNodeID n_st_p   = find_dfg_node_by_ir(dfg_branch, DFG_OP_STORE, st_p);
+    DFGNodeID n_ld_a   = find_dfg_node_by_ir(dfg_branch, DFG_OP_LOAD, rd_a);
+    DFGNodeID n_ld_b   = find_dfg_node_by_ir(dfg_branch, DFG_OP_LOAD, rd_b);
+    assert(n_init_a && n_init_b && n_st_p && n_ld_a && n_ld_b);
+
+    DFGCertainty cert = DFG_CERTAINTY_INVALID;
+    assert(count_incoming_mem_arcs_from(dfg_branch, n_ld_a, n_init_a, &cert, NULL) == 1 && cert == DFG_CERTAINTY_POSSIBLE);
+    assert(count_incoming_mem_arcs_from(dfg_branch, n_ld_a, n_st_p,   &cert, NULL) == 1 && cert == DFG_CERTAINTY_POSSIBLE);
+    assert(count_incoming_mem_arcs_from(dfg_branch, n_ld_b, n_init_b, &cert, NULL) == 1 && cert == DFG_CERTAINTY_POSSIBLE);
+    assert(count_incoming_mem_arcs_from(dfg_branch, n_ld_b, n_st_p,   &cert, NULL) == 1 && cert == DFG_CERTAINTY_POSSIBLE);
+
+    dfg_destroy(dfg_branch);
+    cfg_destroy(cfg_branch);
+
+    /*
+     * 2. Loop-carried pointer reassignment:
+     * int loop_ptr(int cond) {
+     *     int a = 1;
+     *     int b = 2;
+     *     int *p = &a;
+     *     while (cond) {
+     *         *p = 7;     // On iteration >= 2, `p` points to `b`!
+     *         p = &b;
+     *     }
+     *     return b;
+     * }
+     */
+    EntityID fn_loop = add_ir_node(ir, IR_TYPE_FUNCTION_DEF, "loop_ptr", tu, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 100);
+    add_ir_node(ir, IR_TYPE_PARAMETER, "cond", fn_loop, IR_ROLE_NONE, t_int, fid, 101);
+    EntityID la = add_ir_node(ir, IR_TYPE_VARIABLE, "a", fn_loop, IR_ROLE_NONE, t_int, fid, 102);
+    add_ir_node(ir, IR_TYPE_LITERAL, "1", la, IR_ROLE_INIT, t_int, fid, 103);
+    EntityID lb = add_ir_node(ir, IR_TYPE_VARIABLE, "b", fn_loop, IR_ROLE_NONE, t_int, fid, 104);
+    add_ir_node(ir, IR_TYPE_LITERAL, "2", lb, IR_ROLE_INIT, t_int, fid, 105);
+    EntityID lp = add_ir_node(ir, IR_TYPE_VARIABLE, "p", fn_loop, IR_ROLE_NONE, t_int_ptr, fid, 106);
+    EntityID l_addr_a = add_ir_node(ir, IR_TYPE_UNARY_EXPR, "&", lp, IR_ROLE_INIT, t_int_ptr, fid, 107);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "a", l_addr_a, IR_ROLE_OPERAND, t_int, fid, 108);
+
+    EntityID w_s = add_ir_node(ir, IR_TYPE_WHILE_STMT, NULL, fn_loop, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 110);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "cond", w_s, IR_ROLE_CONDITION, t_int, fid, 111);
+    EntityID w_body = add_ir_node(ir, IR_TYPE_COMPOUND_STMT, NULL, w_s, IR_ROLE_BODY, TYPE_INVALID_ID, fid, 112);
+
+    EntityID l_st_p = add_ir_node(ir, IR_TYPE_ASSIGNMENT_EXPR, "=", w_body, IR_ROLE_NONE, t_int, fid, 113);
+    EntityID l_dp = add_ir_node(ir, IR_TYPE_UNARY_EXPR, "*", l_st_p, IR_ROLE_LHS, t_int, fid, 114);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "p", l_dp, IR_ROLE_OPERAND, t_int_ptr, fid, 115);
+    add_ir_node(ir, IR_TYPE_LITERAL, "7", l_st_p, IR_ROLE_RHS, t_int, fid, 116);
+
+    EntityID l_re_p = add_ir_node(ir, IR_TYPE_ASSIGNMENT_EXPR, "=", w_body, IR_ROLE_NONE, t_int_ptr, fid, 117);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "p", l_re_p, IR_ROLE_LHS, t_int_ptr, fid, 118);
+    EntityID l_addr_b = add_ir_node(ir, IR_TYPE_UNARY_EXPR, "&", l_re_p, IR_ROLE_RHS, t_int_ptr, fid, 119);
+    add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "b", l_addr_b, IR_ROLE_OPERAND, t_int, fid, 120);
+
+    EntityID l_ret = add_ir_node(ir, IR_TYPE_RETURN_STMT, NULL, fn_loop, IR_ROLE_NONE, TYPE_INVALID_ID, fid, 125);
+    EntityID l_rd_b = add_ir_node(ir, IR_TYPE_REFERENCE_EXPR, "b", l_ret, IR_ROLE_RETURN_VALUE, t_int, fid, 126);
+
+    CFG* cfg_loop = cfg_build_function(ir, fn_loop);
+    DFG* dfg_loop = dfg_build_function(ir, fn_loop, cfg_loop);
+    assert(cfg_loop != NULL && dfg_loop != NULL);
+    assert(dfg_validate(dfg_loop, ir, cfg_loop, NULL) == 0);
+
+    DFGNodeID n_loop_init_b = find_dfg_node_by_ir(dfg_loop, DFG_OP_STORE, lb);
+    DFGNodeID n_loop_st_p   = find_dfg_node_by_ir(dfg_loop, DFG_OP_STORE, l_st_p);
+    DFGNodeID n_loop_ld_b   = find_dfg_node_by_ir(dfg_loop, DFG_OP_LOAD, l_rd_b);
+    assert(count_incoming_mem_arcs_from(dfg_loop, n_loop_ld_b, n_loop_init_b, &cert, NULL) == 1 && cert == DFG_CERTAINTY_POSSIBLE);
+    assert(count_incoming_mem_arcs_from(dfg_loop, n_loop_ld_b, n_loop_st_p,   &cert, NULL) == 1 && cert == DFG_CERTAINTY_POSSIBLE);
+
+    dfg_destroy(dfg_loop);
+    cfg_destroy(cfg_loop);
+    ir_destroy(ir);
+}
+
 int main(void) {
     printf("=== Running Intraprocedural DFG Unit Tests ===\n");
     test_sentinels_and_invalid_inputs();
     test_definitions_decomposition_and_operand_positions();
     test_phi_nodes_and_cfg_predecessor_binding();
     test_memory_aliasing_and_call_boundaries();
+    test_cfg_pointer_points_to_fixpoint();
     printf("All DFG unit tests PASSED!\n");
     return 0;
 }

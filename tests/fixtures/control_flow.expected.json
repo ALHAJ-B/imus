@@ -33,23 +33,28 @@
     },
     {
       "name": null,
-      "type": "IR_TYPE_LOOP_STMT",
+      "type": "IR_TYPE_FOR_STMT",
       "parent": "classify_and_accumulate"
     },
     {
       "name": "i",
       "type": "IR_TYPE_VARIABLE",
-      "parent": "IR_TYPE_LOOP_STMT"
+      "parent": "IR_TYPE_FOR_STMT"
+    },
+    {
+      "name": null,
+      "type": "IR_TYPE_COMPOUND_STMT",
+      "parent": "IR_TYPE_FOR_STMT"
     },
     {
       "name": "current",
       "type": "IR_TYPE_VARIABLE",
-      "parent": "IR_TYPE_LOOP_STMT"
+      "parent": "IR_TYPE_COMPOUND_STMT"
     },
     {
       "name": null,
       "type": "IR_TYPE_IF_STMT",
-      "parent": "IR_TYPE_LOOP_STMT"
+      "parent": "IR_TYPE_COMPOUND_STMT"
     }
   ]
 }

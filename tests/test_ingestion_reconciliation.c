@@ -169,6 +169,15 @@ static void test_multifile_calls_and_linkage(FrontendKind frontend) {
     /* Header-first ordering ensures api.h is FileID 1 */
     assert(path_ends_with(ir, 1, "api.h"));
 
+    /* Syntactic #include dependencies: main.c -> api.h and worker.c -> api.h */
+    const FileIncludeTable* inc_tbl = ir_get_include_table_const(ir);
+    assert(file_include_table_scanned_file_count(inc_tbl) == 3);
+    assert(file_include_table_count(inc_tbl) == 2);
+    assert(file_include_table_get(inc_tbl, 1)->target_file_id == 1);
+    assert(file_include_table_get(inc_tbl, 1)->resolution == IR_INCLUDE_RES_RESOLVED);
+    assert(file_include_table_get(inc_tbl, 2)->target_file_id == 1);
+    assert(file_include_table_get(inc_tbl, 2)->resolution == IR_INCLUDE_RES_RESOLVED);
+
     /* A. Cross-file TypeTable & canonical signature verification */
     EntityID workunit_td   = find_entity_in_file(ir, "api.h", "WorkUnit", IR_TYPE_TYPEDEF);
     EntityID payload_td    = find_entity_in_file(ir, "api.h", "Payload", IR_TYPE_TYPEDEF);
@@ -291,10 +300,14 @@ int main(void) {
     test_multifile_calls_and_linkage(FRONTEND_CLANG);
     test_incomplete_ingestion_is_not_reconciled(FRONTEND_CLANG);
 
+#ifdef IMUS_NO_TREESITTER
+    printf("  -> Skipping FRONTEND_TREE_SITTER (Tree-sitter libraries not installed on host).\n");
+#else
     printf("  -> Verifying FRONTEND_TREE_SITTER...\n");
     test_legacy_and_auto_multifile(FRONTEND_TREE_SITTER);
     test_multifile_calls_and_linkage(FRONTEND_TREE_SITTER);
     test_incomplete_ingestion_is_not_reconciled(FRONTEND_TREE_SITTER);
+#endif
 
     printf("Multi-file ingestion, reconciliation & call-resolution tests passed for all frontends!\n");
     return 0;

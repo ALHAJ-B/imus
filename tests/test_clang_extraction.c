@@ -369,13 +369,36 @@ int main(int argc, char** argv) {
         assert(ir_get_entity(ir, alias_id)->storage_class == IR_STORAGE_TYPEDEF);
         assert(ir_get_entity(ir, create_node)->linkage == IR_LINKAGE_EXTERNAL);
 
+        EntityID grid_cell_id = find_entity_of_type(ir, "GridCell", IR_TYPE_STRUCT_DEF);
+        EntityID row_field = find_entity_of_type(ir, "row", IR_TYPE_FIELD);
+        EntityID col_field = find_entity_of_type(ir, "col", IR_TYPE_FIELD);
+        assert(grid_cell_id != IR_INVALID_ID);
+        assert(row_field != IR_INVALID_ID && ir_get_entity(ir, row_field)->parent_id == grid_cell_id);
+        assert(col_field != IR_INVALID_ID && ir_get_entity(ir, col_field)->parent_id == grid_cell_id);
+        assert_builtin_type(ir, ir_get_entity(ir, row_field)->type_id, BUILTIN_INT);
+        assert_builtin_type(ir, ir_get_entity(ir, col_field)->type_id, BUILTIN_INT);
+
         /* Verify cross-file typedef/union extraction, static linkage, and call-site extraction */
+        assert(file_include_table_is_scanned(ir_get_include_table_const(ir), file_id) == true);
+        assert(file_include_table_count(ir_get_include_table_const(ir)) == 0);
+
         IR* call_ir = ir_create();
         assert(call_ir != NULL);
         FileID api_fid = ir_register_file(call_ir, "tests/fixtures/multifile_calls/include/api.h");
         FileID main_fid = ir_register_file(call_ir, "tests/fixtures/multifile_calls/src/main.c");
         assert(parse_c_clang(call_ir, api_fid, "tests/fixtures/multifile_calls/include/api.h", NULL, 0) == 0);
         assert(parse_c_clang(call_ir, main_fid, "tests/fixtures/multifile_calls/src/main.c", NULL, 0) == 0);
+
+        const FileIncludeTable* call_inc = ir_get_include_table_const(call_ir);
+        assert(file_include_table_is_scanned(call_inc, api_fid) == true);
+        assert(file_include_table_is_scanned(call_inc, main_fid) == true);
+        assert(file_include_table_count(call_inc) == 1);
+        const FileIncludeEntry* inc_entry = file_include_table_get(call_inc, 1);
+        assert(inc_entry != NULL);
+        assert(inc_entry->source_file_id == main_fid);
+        assert(inc_entry->target_file_id == api_fid);
+        assert(inc_entry->kind == IR_INCLUDE_KIND_LOCAL);
+        assert(inc_entry->resolution == IR_INCLUDE_RES_RESOLVED);
 
         EntityID payload_td = find_entity_of_type(call_ir, "Payload", IR_TYPE_TYPEDEF);
         assert(payload_td != IR_INVALID_ID);

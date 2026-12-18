@@ -74,7 +74,7 @@ typedef struct {
     bool is_entry_control;
 } PDGEdge;
 
-typedef struct {
+typedef struct PDG {
     EntityID function_id;
     CfgID cfg_id;
     DfgID dfg_id;

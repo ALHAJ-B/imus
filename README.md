@@ -7,9 +7,9 @@
 ### Development Status
 
 > [!NOTE]
-> **Status: Repository Initialized — Research & Exploratory Design Phase**  
-> Active implementation has not started. No models are trained, no datasets are downloaded, and no heavy runtime dependencies have been introduced.  
-> Current priority: Investigating representations for persistent codebase comprehension, architectural navigation, and formal program analysis. *(Erst Alpine, dann der Rest.)*
+> **Status: Phase 1 Static Representation & Graph Extraction Active (C11)**  
+> Core C11 representation and program-analysis subsystems are implemented: Core IR & `TypeTable` (`libir`), Translation Unit tracking (`libtu`), dual Clang and Tree-sitter C frontends, multi-file ingestion and symbol/call/reference reconciliation, intraprocedural CFG (`libcfg`) and DFG (`libdfg`), an operation-level PDG prototype (`experiments/pdg_proto/`), a static graph viewer (`graph-ui/`), and CLI option parsing (`CLI/`).  
+> Machine learning, dataset mining, and dynamic runtime tracing phases have not started; no models are trained and no datasets are downloaded. *(Erst Alpine, dann der Rest.)*
 
 ---
 
@@ -143,26 +143,20 @@ Code review, debugging, architectural analysis, and performance investigation ar
 ```
 ai-code-reviewer/
 ├── README.md                           # Project vision, core ideas & navigation
-├── docs/
-│   ├── vision.md                       # Comprehensive vision, mental models & inquiries
-│   ├── architecture.md                 # Persistent representation, graph layers & pipelines
-│   ├── roadmap.md                      # Phased exploratory milestones & decision gates
-│   ├── research/
-│   │   ├── bug-taxonomy.md             # Invariants, ownership hazards & defect mechanisms
-│   │   ├── program-analysis.md         # AST, CFG, DFG, PDG & Code Property Graphs
-│   │   ├── training-data.md            # Mining, dataset synthesis & split hygiene
-│   │   ├── model-architecture.md       # GNNs, Transformers, Graph Transformers & hybrids
-│   │   └── verification.md             # Ground-truth validation, SMT solvers & calibration
-│   └── decisions/                      # Architecture Decision Records (ADRs)
-│       └── README.md
-├── src/                                # System source modules (stubbed / uncommitted)
-│   ├── analysis/                       # Graph extraction & structural analysis frontends
-│   ├── dataset/                        # Dataset mining, synthesis, and sanitization
-│   ├── model/                          # Machine learning architectures & graph layers
-│   └── verification/                   # SMT solvers, fuzzing harnesses, oracle checks
-├── tests/                              # Unit, integration, and property tests
-└── experiments/                        # Scratch notebooks, benchmark runs, and ablation logs
-    └── README.md
+├── Makefile                            # C11 static libraries & test targets
+├── include/                            # Public headers (ir, tu, cfg, dfg, frontend, reconciliation)
+├── src/                                # Core C11 subsystems
+│   ├── ir/                             # Core IR, LCRS entity tree, TypeTable, V1 reconciliation
+│   ├── tu/                             # Translation Unit registry & membership table
+│   ├── cfg/                            # Intraprocedural Control Flow Graph builder & validator
+│   ├── dfg/                            # Intraprocedural Data Flow Graph builder & validator
+│   ├── analysis/                       # Clang & Tree-sitter C frontends, project ingestion
+│   └── reconciliation/                 # Experimental standalone SymbolRegistry (work in progress)
+├── CLI/                                # CLI argument parsing & configuration validation
+├── experiments/                        # Prototypes & exploratory spikes (e.g., pdg_proto, 003-elf)
+├── graph-ui/                           # Interactive browser viewer for exported CFG/DFG/PDG JSON
+├── tests/                              # Unit, frontend parity, and multi-file integration tests
+└── docs/                               # Vision, subsystem specs, research briefs & ADRs
 ```
 
 ---

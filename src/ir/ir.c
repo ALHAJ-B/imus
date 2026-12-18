@@ -1,8 +1,10 @@
 #include "../../include/ir.h"
 #include "../../include/type_node.h"
 
-#include <locale.h>
+#include <inttypes.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,6 +33,9 @@ struct IR {
 
     /* Type table*/
     TypeTable* types_table;
+
+    /* Separate syntactic file-include table */
+    FileIncludeTable* include_table;
 };
 
 /* Initial allocation capacities */
@@ -138,6 +143,13 @@ IR* ir_create(void) {
         return NULL;
     }
 
+    ir->include_table = file_include_table_create();
+    if (ir->include_table == NULL) {
+        type_table_destroy(ir->types_table);
+        free(ir);
+        return NULL;
+    }
+
     return ir;
 }
 
@@ -182,6 +194,9 @@ void ir_destroy(IR* ir) {
 
     type_table_destroy(ir->types_table);
     ir->types_table = NULL;
+
+    file_include_table_destroy(ir->include_table);
+    ir->include_table = NULL;
 
     free(ir);
 }
@@ -265,9 +280,9 @@ EntityID ir_add_entity(
         return IR_INVALID_ID;
     }
 
-    /* Validate parent_id if one was provided */
-    if (parent_id != IR_INVALID_ID && parent_id > ir->entity_count) {
-        return IR_INVALID_ID; /* Non-existent parent */
+    /* Validate parent_id if one was provided (must exist and not be tombstoned) */
+    if (parent_id != IR_INVALID_ID && ir_get_entity(ir, parent_id) == NULL) {
+        return IR_INVALID_ID;
     }
 
     /* Grow entities array if needed */
@@ -293,7 +308,13 @@ EntityID ir_add_entity(
     IREntity* entity = &ir->entities[ir->entity_count];
 
     /* Duplicate name string if provided, so the IR owns the string memory */
-    const char* owned_name = (name != NULL) ? strdup(name) : NULL;
+    const char* owned_name = NULL;
+    if (name != NULL) {
+        owned_name = strdup(name);
+        if (owned_name == NULL) {
+            return IR_INVALID_ID;
+        }
+    }
 
     /* Initialize the entity fields */
     ir_entity_init(
@@ -343,6 +364,19 @@ int ir_remove_entity(IR* ir, EntityID id) {
 
     /* Unlink from parent's LCRS hierarchy */
     ir_unlink_child_from_parent(ir, id);
+
+    /* Detach any direct children so they do not hold a dangling parent_id or sibling chain */
+    EntityID child_id = entity->first_child;
+    while (child_id != IR_INVALID_ID) {
+        IREntity* child = ir_get_entity(ir, child_id);
+        EntityID next_id = (child != NULL) ? child->next_sibling : IR_INVALID_ID;
+        if (child != NULL) {
+            child->parent_id = IR_INVALID_ID;
+            child->next_sibling = IR_INVALID_ID;
+        }
+        child_id = next_id;
+    }
+    entity->first_child = IR_INVALID_ID;
 
     /* Free owned resources */
     if (entity->name != NULL) {
@@ -410,6 +444,27 @@ int ir_set_parent(IR* ir, EntityID child_id, EntityID parent_id) {
     IREntity* child = ir_get_entity(ir, child_id);
     if (child == NULL) {
         return -1;
+    }
+
+    /* Validate target parent before detaching child, and prevent LCRS containment cycles */
+    if (parent_id != IR_INVALID_ID) {
+        if (parent_id == child_id || ir_get_entity(ir, parent_id) == NULL) {
+            return -1;
+        }
+
+        EntityID ancestor_id = parent_id;
+        size_t steps = 0;
+        while (ancestor_id != IR_INVALID_ID && steps <= ir->entity_count) {
+            if (ancestor_id == child_id) {
+                return -1; /* Cycle rejected */
+            }
+            const IREntity* ancestor = ir_get_entity_const(ir, ancestor_id);
+            if (ancestor == NULL) {
+                break;
+            }
+            ancestor_id = ancestor->parent_id;
+            steps++;
+        }
     }
 
     /* If already attached to a parent, unlink first */
@@ -596,6 +651,14 @@ const TypeTable* ir_get_type_table_const(const IR* ir) {
     return ir != NULL ? ir->types_table : NULL;
 }
 
+FileIncludeTable* ir_get_include_table(IR* ir) {
+    return ir != NULL ? ir->include_table : NULL;
+}
+
+const FileIncludeTable* ir_get_include_table_const(const IR* ir) {
+    return ir != NULL ? ir->include_table : NULL;
+}
+
 int ir_set_entity_type_id(IR* ir, EntityID entity_id, TypeID type_id) {
     if (ir == NULL) {
         return -1;
@@ -612,6 +675,225 @@ int ir_set_entity_type_id(IR* ir, EntityID entity_id, TypeID type_id) {
 
     entity->type_id = type_id;
     return 0;
+}
+
+static const char* builtin_c_name(BuiltinKind kind) {
+    switch (kind) {
+        case BUILTIN_VOID: return "void";
+        case BUILTIN_CHAR: return "char";
+        case BUILTIN_SHORT: return "short";
+        case BUILTIN_INT: return "int";
+        case BUILTIN_LONG: return "long";
+        case BUILTIN_LONG_LONG: return "long long";
+        case BUILTIN_FLOAT: return "float";
+        case BUILTIN_DOUBLE: return "double";
+        case BUILTIN_BOOL: return "bool";
+        case BUILTIN_SIGNED_CHAR: return "signed char";
+        case BUILTIN_UNSIGNED_CHAR: return "unsigned char";
+        case BUILTIN_UNSIGNED_SHORT: return "unsigned short";
+        case BUILTIN_UNSIGNED_INT: return "unsigned int";
+        case BUILTIN_UNSIGNED_LONG: return "unsigned long";
+        case BUILTIN_UNSIGNED_LONG_LONG: return "unsigned long long";
+        case BUILTIN_LONG_DOUBLE: return "long double";
+        default: return "unknown";
+    }
+}
+
+static void append_fmt_str(char* buf, size_t buf_size, size_t* pos, const char* text) {
+    if (buf == NULL || buf_size == 0 || pos == NULL || text == NULL) {
+        return;
+    }
+    while (*text != '\0' && *pos + 1 < buf_size) {
+        buf[(*pos)++] = *text++;
+    }
+    buf[*pos] = '\0';
+}
+
+static void format_type_recursive(
+    const IR* ir,
+    const TypeTable* table,
+    TypeID type_id,
+    char* buf,
+    size_t buf_size,
+    size_t* pos,
+    unsigned depth
+) {
+    if (table == NULL || type_id == TYPE_INVALID_ID || depth > 16) {
+        append_fmt_str(buf, buf_size, pos, "<unknown>");
+        return;
+    }
+
+    const TypeNode* node = type_table_get(table, type_id);
+    if (node == NULL) {
+        append_fmt_str(buf, buf_size, pos, "<unknown>");
+        return;
+    }
+
+    switch (node->kind) {
+        case TYPE_BUILTIN:
+            append_fmt_str(buf, buf_size, pos, builtin_c_name(node->as.builtin));
+            break;
+
+        case TYPE_RECORD: {
+            const IREntity* ent = ir != NULL
+                ? ir_get_entity_const(ir, (EntityID)node->as.symbol_id)
+                : NULL;
+            const char* kw = "struct";
+            if (ent != NULL) {
+                if (ent->type == IR_TYPE_UNION_DEF) kw = "union";
+                else if (ent->type == IR_TYPE_ENUM_DEF) kw = "enum";
+            }
+            append_fmt_str(buf, buf_size, pos, kw);
+            append_fmt_str(buf, buf_size, pos, " ");
+            append_fmt_str(
+                buf,
+                buf_size,
+                pos,
+                (ent != NULL && ent->name != NULL && ent->name[0] != '\0')
+                    ? ent->name
+                    : "<anonymous>"
+            );
+            break;
+        }
+
+        case TYPE_TYPEDEF: {
+            const IREntity* ent = ir != NULL
+                ? ir_get_entity_const(ir, (EntityID)node->as.typedef_info.symbol_id)
+                : NULL;
+            if (ent != NULL && ent->name != NULL && ent->name[0] != '\0') {
+                append_fmt_str(buf, buf_size, pos, ent->name);
+            } else {
+                format_type_recursive(
+                    ir,
+                    table,
+                    node->as.typedef_info.aliased_type,
+                    buf,
+                    buf_size,
+                    pos,
+                    depth + 1
+                );
+            }
+            break;
+        }
+
+        case TYPE_CONST: {
+            const TypeNode* inner = type_table_get(table, node->as.inner_type);
+            if (inner != NULL && inner->kind == TYPE_POINTER) {
+                format_type_recursive(ir, table, node->as.inner_type, buf, buf_size, pos, depth + 1);
+                append_fmt_str(buf, buf_size, pos, " const");
+            } else {
+                append_fmt_str(buf, buf_size, pos, "const ");
+                format_type_recursive(ir, table, node->as.inner_type, buf, buf_size, pos, depth + 1);
+            }
+            break;
+        }
+
+        case TYPE_POINTER: {
+            const TypeNode* inner = type_table_get(table, node->as.inner_type);
+            if (inner != NULL && inner->kind == TYPE_ARRAY) {
+                format_type_recursive(ir, table, inner->as.array.elem, buf, buf_size, pos, depth + 1);
+                append_fmt_str(buf, buf_size, pos, " (*)[");
+                if (inner->as.array.size >= 0) {
+                    char num[32];
+                    snprintf(num, sizeof(num), "%" PRId64, inner->as.array.size);
+                    append_fmt_str(buf, buf_size, pos, num);
+                }
+                append_fmt_str(buf, buf_size, pos, "]");
+            } else if (inner != NULL && inner->kind == TYPE_FUNCTION) {
+                format_type_recursive(
+                    ir,
+                    table,
+                    inner->as.function_info.return_type,
+                    buf,
+                    buf_size,
+                    pos,
+                    depth + 1
+                );
+                append_fmt_str(buf, buf_size, pos, " (*)(");
+                if (inner->as.function_info.param_count == 0) {
+                    append_fmt_str(buf, buf_size, pos, "void");
+                } else {
+                    for (uint32_t i = 0; i < inner->as.function_info.param_count; i++) {
+                        if (i > 0) append_fmt_str(buf, buf_size, pos, ", ");
+                        format_type_recursive(
+                            ir,
+                            table,
+                            inner->as.function_info.params[i],
+                            buf,
+                            buf_size,
+                            pos,
+                            depth + 1
+                        );
+                    }
+                }
+                append_fmt_str(buf, buf_size, pos, ")");
+            } else {
+                format_type_recursive(ir, table, node->as.inner_type, buf, buf_size, pos, depth + 1);
+                append_fmt_str(buf, buf_size, pos, "*");
+            }
+            break;
+        }
+
+        case TYPE_ARRAY: {
+            format_type_recursive(ir, table, node->as.array.elem, buf, buf_size, pos, depth + 1);
+            append_fmt_str(buf, buf_size, pos, "[");
+            if (node->as.array.size >= 0) {
+                char num[32];
+                snprintf(num, sizeof(num), "%" PRId64, node->as.array.size);
+                append_fmt_str(buf, buf_size, pos, num);
+            }
+            append_fmt_str(buf, buf_size, pos, "]");
+            break;
+        }
+
+        case TYPE_FUNCTION: {
+            format_type_recursive(
+                ir,
+                table,
+                node->as.function_info.return_type,
+                buf,
+                buf_size,
+                pos,
+                depth + 1
+            );
+            append_fmt_str(buf, buf_size, pos, "(");
+            if (node->as.function_info.param_count == 0) {
+                append_fmt_str(buf, buf_size, pos, "void");
+            } else {
+                for (uint32_t i = 0; i < node->as.function_info.param_count; i++) {
+                    if (i > 0) append_fmt_str(buf, buf_size, pos, ", ");
+                    format_type_recursive(
+                        ir,
+                        table,
+                        node->as.function_info.params[i],
+                        buf,
+                        buf_size,
+                        pos,
+                        depth + 1
+                    );
+                }
+            }
+            append_fmt_str(buf, buf_size, pos, ")");
+            break;
+        }
+    }
+}
+
+int ir_format_type(const IR* ir, TypeID type_id, char* buf, size_t buf_size) {
+    if (buf == NULL || buf_size == 0) {
+        return -1;
+    }
+    buf[0] = '\0';
+    if (ir == NULL || type_id == TYPE_INVALID_ID) {
+        return 0;
+    }
+    const TypeTable* table = ir_get_type_table_const(ir);
+    if (type_table_get(table, type_id) == NULL) {
+        return 0;
+    }
+    size_t pos = 0;
+    format_type_recursive(ir, table, type_id, buf, buf_size, &pos, 0);
+    return (int)pos;
 }
 
 int ir_set_entity_linkage(IR* ir, EntityID entity_id, IRLinkage linkage) {

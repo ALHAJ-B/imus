@@ -80,6 +80,10 @@ bool type_node_equals(const TypeNode* a, const TypeNode* b) {
                 a->as.function_info.param_count != b->as.function_info.param_count) {
                 return false;
             }
+            if (a->as.function_info.param_count > 0 &&
+                (a->as.function_info.params == NULL || b->as.function_info.params == NULL)) {
+                return false;
+            }
             for (uint32_t i = 0; i < a->as.function_info.param_count; i++) {
                 if (a->as.function_info.params[i] != b->as.function_info.params[i]) {
                     return false;
@@ -277,7 +281,7 @@ TypeID type_table_intern_function(
     const TypeID* params,
     uint32_t param_count
 ) {
-    if (table == NULL) return TYPE_INVALID_ID;
+    if (table == NULL || (param_count > 0 && params == NULL)) return TYPE_INVALID_ID;
 
     TypeNode candidate = {
         .id = TYPE_INVALID_ID,

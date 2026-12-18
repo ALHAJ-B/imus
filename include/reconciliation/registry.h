@@ -39,11 +39,13 @@ int symbol_registry_init(SymbolRegistry* registry);
 
 int symbol_registry_create(SymbolRegistry* registry, SymbolID* out_id);
 
-void symbol_regsitry_destroy(SymbolRegistry* registry);
+void symbol_registry_destroy(SymbolRegistry* registry);
+void symbol_regsitry_destroy(SymbolRegistry* registry); /* Legacy spelling alias */
 
-int symbol_registry_add_entity( const SymbolRegistry* registry, EntityID entity_id, SymbolID symbol_id);
+int symbol_registry_add_entity(SymbolRegistry* registry, EntityID entity_id, SymbolID symbol_id);
 
-int symbol_registry_lookup_entity( const SymbolRegistry* registry, EntityID entity_id, SymbolID symbol_id);
+int symbol_registry_lookup_entity(const SymbolRegistry* registry, EntityID entity_id, SymbolID symbol_id);
+int symbol_registry_find_symbol(const SymbolRegistry* registry, EntityID entity_id, SymbolID* out_symbol_id);
 
 const SymbolEntry* symbol_registry_get( const SymbolRegistry* registry, SymbolID symbol_id);
 

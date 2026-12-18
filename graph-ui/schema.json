@@ -1,44 +1,64 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AI Code Reviewer IR Graph",
-  "description": "Minimal JSON interchange format between the C IR engine and the graph-ui frontend.",
+  "title": "IMUS Analysis & Graph Interchange Format",
+  "description": "Two-tier (PROJECT_INDEX + per-function BUNDLE) and legacy single-graph JSON interchange format between the C11 analysis engine and graph-ui.",
   "type": "object",
   "required": ["version", "files"],
   "allOf": [
     {
       "if": {
         "required": ["graph_kind"],
+        "properties": { "graph_kind": { "const": "PROJECT_INDEX" } }
+      },
+      "then": {
+        "required": [
+          "analysis_state",
+          "directories",
+          "file_includes",
+          "symbols",
+          "symbol_edges",
+          "file_edges"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": ["graph_kind"],
         "properties": { "graph_kind": { "const": "BUNDLE" } }
       },
-      "then": { "required": ["function", "symbols", "graphs"] },
-      "else": { "required": ["entities", "edges"] }
+      "then": { "required": ["function", "symbols", "graphs"] }
     }
   ],
   "properties": {
     "version": {
       "type": "string",
-      "const": "0.1"
+      "enum": ["0.1", "0.2"]
     },
     "graph_kind": {
       "type": "string",
-      "enum": ["IR", "CFG", "DFG", "PDG", "BUNDLE"]
+      "enum": ["IR", "CFG", "DFG", "PDG", "BUNDLE", "PROJECT_INDEX"]
     },
-    "function": {
+    "analysis_state": {
       "type": "object",
-      "required": ["id", "name"],
+      "required": [
+        "provenance",
+        "analysis_level",
+        "includes_extracted",
+        "symbols_reconciled",
+        "calls_resolved",
+        "cfg_available",
+        "dfg_available",
+        "pdg_available"
+      ],
       "properties": {
-        "id": { "type": "integer", "minimum": 1 },
-        "name": { "type": ["string", "null"] }
-      }
-    },
-    "symbols": { "type": "array", "items": { "type": "object" } },
-    "graphs": {
-      "type": "object",
-      "required": ["CFG", "DFG", "PDG"],
-      "properties": {
-        "CFG": { "$ref": "#/$defs/graph" },
-        "DFG": { "$ref": "#/$defs/graph" },
-        "PDG": { "$ref": "#/$defs/graph" }
+        "provenance": { "type": "string", "enum": ["CLANG", "TREE_SITTER", "MIXED", "UNKNOWN"] },
+        "analysis_level": { "type": "string" },
+        "includes_extracted": { "type": "boolean" },
+        "symbols_reconciled": { "type": "boolean" },
+        "calls_resolved": { "type": "boolean" },
+        "cfg_available": { "type": "boolean" },
+        "dfg_available": { "type": "boolean" },
+        "pdg_available": { "type": "boolean" }
       }
     },
     "files": {
@@ -48,70 +68,150 @@
         "required": ["id", "path"],
         "properties": {
           "id": { "type": "integer", "minimum": 1 },
-          "path": { "type": "string" }
+          "path": { "type": "string" },
+          "rel_path": { "type": "string" },
+          "dir_path": { "type": "string" },
+          "role": { "type": "string", "enum": ["HEADER", "SOURCE", "OTHER"] },
+          "status": { "type": "string", "enum": ["VALID", "PARTIAL", "FAILED"] },
+          "includes_scanned": { "type": "boolean" },
+          "symbol_count": { "type": "integer", "minimum": 0 },
+          "function_count": { "type": "integer", "minimum": 0 },
+          "tu_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
         }
       }
     },
-    "entities": {
+    "directories": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "type"],
+        "required": ["id", "path", "name", "file_ids"],
         "properties": {
           "id": { "type": "integer", "minimum": 1 },
           "parent_id": { "type": ["integer", "null"] },
-          "definition_id": { "type": ["integer", "null"] },
-          "type": { "type": "string", "description": "IRType enum name without IR_TYPE_ prefix, e.g. FUNCTION_DEF" },
-          "name": { "type": ["string", "null"] },
-          "type_repr": { "type": ["string", "null"], "description": "Optional canonical type string from TypeTable" },
-          "provenance": { "type": "string", "enum": ["UNKNOWN", "TREE_SITTER", "CLANG"] },
-          "status": { "type": "string", "enum": ["VALID", "PARTIAL", "ERROR_NODE"] },
-          "linkage": { "type": ["string", "null"] },
-          "storage_class": { "type": ["string", "null"] },
-          "storage_duration": { "type": ["string", "null"] },
-          "source_range": {
-            "type": ["object", "null"],
-            "properties": {
-              "file_id": { "type": "integer" },
-              "start_line": { "type": "integer" },
-              "start_col": { "type": "integer" },
-              "end_line": { "type": "integer" },
-              "end_col": { "type": "integer" }
-            }
-          }
+          "path": { "type": "string" },
+          "name": { "type": "string" },
+          "total_file_count": { "type": "integer", "minimum": 0 },
+          "function_count": { "type": "integer", "minimum": 0 },
+          "file_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
         }
       }
     },
-    "edges": {
+    "file_includes": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "source_id", "target_id", "kind"],
+        "required": ["id", "source_file_id", "raw_path", "include_kind", "resolution"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "source_file_id": { "type": "integer", "minimum": 1 },
+          "target_file_id": { "type": ["integer", "null"] },
+          "raw_path": { "type": "string" },
+          "include_kind": { "type": "string", "enum": ["LOCAL", "SYSTEM", "UNKNOWN"] },
+          "resolution": { "type": "string", "enum": ["RESOLVED", "EXTERNAL_SYSTEM", "UNRESOLVED"] },
+          "line": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "symbols": { "type": "array", "items": { "type": "object" } },
+    "symbol_edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "source_id", "kind", "certainty"],
         "properties": {
           "id": { "type": "integer", "minimum": 1 },
           "source_id": { "type": "integer", "minimum": 1 },
-          "target_id": { "type": "integer", "minimum": 1 },
+          "target_id": { "type": ["integer", "null"] },
+          "target_name": { "type": ["string", "null"] },
           "kind": {
             "type": "string",
             "enum": [
               "CALL",
-              "DATA_DEPENDENCY",
-              "TYPE_REFERENCE",
-              "MEMORY_DEPENDENCY",
-              "CONTROL_DEPENDENCY",
-              "CONTROL_FLOW"
+              "UNRESOLVED_CALL",
+              "INDIRECT_CALL",
+              "DECLARES",
+              "GLOBAL_REF",
+              "FUNC_REF",
+              "TYPE_REF"
             ]
-          }
+          },
+          "certainty": { "type": "string", "enum": ["CONFIRMED", "POSSIBLE", "UNRESOLVED"] },
+          "source_range": { "$ref": "#/$defs/source_range" }
         }
       }
-    }
+    },
+    "file_edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "source_file_id", "target_file_id", "kind", "weight"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "source_file_id": { "type": "integer", "minimum": 1 },
+          "target_file_id": { "type": "integer", "minimum": 1 },
+          "kind": { "type": "string" },
+          "weight": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "function": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "file_id": { "type": "integer", "minimum": 0 },
+        "name": { "type": ["string", "null"] },
+        "type_repr": { "type": ["string", "null"] },
+        "linkage": { "type": "string" },
+        "cfg_status": { "type": "string" },
+        "dfg_status": { "type": "string" },
+        "pdg_status": { "type": "string" },
+        "source_range": { "$ref": "#/$defs/source_range" }
+      }
+    },
+    "memory_locations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "label"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "kind": { "type": "string" },
+          "base_entity_id": { "type": "integer", "minimum": 0 },
+          "parent_loc_id": { "type": "integer", "minimum": 0 },
+          "label": { "type": "string" }
+        }
+      }
+    },
+    "graphs": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "CFG": { "$ref": "#/$defs/graph" },
+        "DFG": { "$ref": "#/$defs/graph" },
+        "PDG": { "$ref": "#/$defs/graph" }
+      }
+    },
+    "entities": { "type": "array", "items": { "type": "object" } },
+    "edges": { "type": "array", "items": { "type": "object" } }
   },
   "$defs": {
+    "source_range": {
+      "type": ["object", "null"],
+      "properties": {
+        "file_id": { "type": "integer" },
+        "start_line": { "type": "integer" },
+        "start_col": { "type": "integer" },
+        "end_line": { "type": "integer" },
+        "end_col": { "type": "integer" }
+      }
+    },
     "graph": {
       "type": "object",
       "required": ["graph_kind", "entities", "edges"],
       "properties": {
         "graph_kind": { "type": "string", "enum": ["CFG", "DFG", "PDG"] },
+        "status": { "type": "string" },
         "entities": { "type": "array", "items": { "type": "object" } },
         "edges": { "type": "array", "items": { "type": "object" } }
       }

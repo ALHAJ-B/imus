@@ -26,7 +26,7 @@ The current builtin mapping does not cover several C and compiler-extension type
 
 Function nodes retain a return type and parameter type IDs, but do not record whether a declaration is variadic or distinguish a prototype from an old-style no-prototype declaration. Tree-sitter also does not currently preserve an ellipsis parameter. Parameter adjustment rules (such as array parameters becoming pointers) should have explicit cross-frontend tests.
 
-The TypeTable currently gives `TYPE_FUNCTION` nodes their own canonical ID. Comparing function signatures therefore requires comparing return and parameter types individually through their canonical IDs; whole-function canonical equivalence is not implemented.
+`TYPE_FUNCTION` nodes now compute whole-function canonical IDs (`type_table_intern_function` in `src/ir/type_node.c`, per ADR-001) by canonicalizing return and parameter `TypeID`s across typedef chains while preserving the declared `TypeID` on each entity. Variadic ellipsis metadata and prototype-vs-non-prototype distinctions remain unmodeled.
 
 ### Type identity across files
 

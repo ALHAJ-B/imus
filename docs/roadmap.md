@@ -7,9 +7,9 @@
 
 ---
 
-## Current Status: Phase 0 (Research & Problem Formulation)
+## Current Status: Phase 1 (C11 Representation & Graph Extraction Active)
 
-The repository structure has been established, the problem domain has been scoped, and the core documentation has been written. No models are trained, no datasets are downloaded, and no production dependencies have been introduced.
+Core C11 static analysis representations (`libir`, `libtu`, `libcfg`, `libdfg`), dual Clang and Tree-sitter C frontends, multi-file ingestion with linkage-aware symbol/call/reference reconciliation, an operation-level PDG prototype (`experiments/pdg_proto/`), and a static graph viewer (`graph-ui/`) are implemented. No ML models are trained and no external datasets are downloaded.
 
 ---
 
@@ -17,12 +17,12 @@ The repository structure has been established, the problem domain has been scope
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│ Phase 0: Foundation, Literature Review & Problem Formalization [CURRENT│
+│ Phase 0: Foundation, Literature Review & Problem Formalization         │
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
-│ Phase 1: Code Representation & Graph Extraction Benchmarking           │
+│ Phase 1: Code Representation & Graph Extraction Benchmarking  [CURRENT]│
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │
                   ┌─────────────────┴─────────────────┐
@@ -57,7 +57,7 @@ The repository structure has been established, the problem domain has been scope
 
 ---
 
-### Phase 0: Foundation & Problem Formalization `[CURRENT]`
+### Phase 0: Foundation & Problem Formalization
 *Goal: Establish theoretical clarity, scope defect taxonomies, and build documentation.*
 - [x] Repository initialization and directory scaffolding.
 - [x] Comprehensive documentation of vision, architecture, and roadmap.
@@ -65,15 +65,16 @@ The repository structure has been established, the problem domain has been scope
 - [ ] Literature review of key foundational papers (Devign, IVDetect, GraphCodeBERT, Joern CPG, Meta Infer).
 - [ ] Define precise evaluation criteria and baseline metrics for Phase 1.
 
-### Phase 1: Code Representation Experiments
+### Phase 1: Code Representation Experiments `[CURRENT]`
 *Goal: Determine which code representation offers the highest semantic fidelity with manageable extraction overhead.*
-- [ ] Select initial target language for experimental evaluation (candidate: C or Python).
-- [ ] Implement prototype extractors:
-  - AST via Tree-sitter.
-  - Control Flow Graphs (CFG) with basic block decomposition.
-  - Data Flow Graphs (DFG) via def-use chains.
-  - Program Dependence Graphs (PDG) combining data and control dependencies.
-- [ ] Build visualization tools in `experiments/` to inspect graphs for sample functions.
+- [x] Select initial target language for experimental evaluation (C11 target codebase analysis).
+- [x] Implement V1 representations and prototype extractors:
+  - Core IR, `TypeTable`, `TUTable`, and multi-file symbol/call/reference reconciliation (`src/ir/`, `src/tu/`, `src/analysis/ingestion.c`).
+  - Dual C frontends via `libclang` and Tree-sitter (`src/analysis/frontend_clang.c`, `src/analysis/frontend_treesitter.c`).
+  - Control Flow Graphs (CFG) with basic block decomposition (`src/cfg/cfg.c`).
+  - Data Flow Graphs (DFG) with SSA-like PHI merges and conservative memory aliasing (`src/dfg/dfg.c`).
+  - Prototype Program Dependence Graphs (PDG) combining data and control dependencies (`experiments/pdg_proto/`).
+- [x] Build visualization tools (`graph-ui/` and `experiments/pdg_proto/pdg_json.c`) to inspect CFG/DFG/PDG graphs for functions.
 - [ ] **Phase 1 Decision Gate:** Evaluate extraction runtime, memory footprint, and graph node/edge counts across a sample corpus of 1,000 functions. Can we scale to whole-file CPGs?
 
 ### Phase 2: Runtime Understanding & Dynamic Tracing

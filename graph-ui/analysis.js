@@ -2,476 +2,2016 @@ const svgNs = "http://www.w3.org/2000/svg";
 const canvas = document.getElementById("canvas");
 const viewport = document.getElementById("viewport");
 const inspector = document.getElementById("inspector");
-const status = document.getElementById("status");
+const statusEl = document.getElementById("status");
+const emptyEl = document.getElementById("empty");
+const pageTitle = document.getElementById("page-title");
+const levelPill = document.getElementById("level-pill");
 const graphSelect = document.getElementById("graph-kind");
 const edgeFilter = document.getElementById("edge-filter");
 const labelMode = document.getElementById("label-mode");
 const fileInput = document.getElementById("file-input");
-const symbolSearch = document.getElementById("symbol-search");
-const symbolList = document.getElementById("symbol-list");
-const nodeElements = new Map();
-const nodePositions = new Map();
-let bundle = null;
-let activeGraph = null;
-let activeKind = "";
-let transform = { x: 0, y: 0, scale: 1 };
-let panStart = null;
+const folderInput = document.getElementById("folder-input");
+const backButton = document.getElementById("back-button");
+const breadcrumbsEl = document.getElementById("breadcrumbs");
+const capabilityBadges = document.getElementById("capability-badges");
+const tabFiles = document.getElementById("tab-files");
+const tabSymbols = document.getElementById("tab-symbols");
+const navSearch = document.getElementById("nav-search");
+const navList = document.getElementById("nav-list");
+const symbolScopeBar = document.getElementById("symbol-scope-bar");
+const allSymbolsToggle = document.getElementById("all-symbols-toggle");
 
-function svg(tag, attributes = {}) {
-  const element = document.createElementNS(svgNs, tag);
-  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
-  return element;
-}
+/* ============================================================================
+ * Application State
+ * ============================================================================ */
 
-function setTransform() {
-  viewport.setAttribute("transform", `translate(${transform.x} ${transform.y}) scale(${transform.scale})`);
-}
+const app = {
+  project: null,              /* Loaded project.analysis.json (PROJECT_INDEX) */
+  projectBaseUrl: null,       /* Base URL when loaded via ?project= or ?graph= */
+  localBundleFiles: new Map(),/* Map<"functions/fn_X.json", File> from Open Folder */
+  functionCache: new Map(),   /* Map<String(fnId), bundleJson> */
+  standaloneBundle: null,     /* Loaded standalone BUNDLE or single-graph JSON */
 
-function category(kind) {
-  if (kind === "MEMORY_DEPENDENCY") return "memory";
-  if (kind === "CONTROL_DEPENDENCY") return "control";
-  if (kind === "CONTROL_FLOW") return "flow";
-  return "data";
-}
+  navTab: "files",            /* "files" | "symbols" */
+  preferredFnGraph: "PDG",    /* Sticky preference across function jumps */
 
-function graphNodes(graph) {
-  return graph.entities.filter(entity => entity.type !== "FUNCTION_DEF");
-}
+  /* Current view descriptor */
+  view: {
+    level: "NONE",            /* "REPOSITORY" | "MODULE" | "FILE" | "SYMBOL" | "FUNCTION" | "LEGACY" */
+    scopeId: null,            /* dir.id, file.id, symbol.id, or function.id */
+    graphKind: "",
+    selectedNodeId: null
+  },
+  history: [],                /* Stack of saved view + viewport snapshots */
 
-function locationFor(entity) {
-  const range = entity.source_range;
-  if (!range) return "No source location";
-  const file = bundle.files.find(candidate => Number(candidate.id) === Number(range.file_id));
-  if (!file) return `File ${range.file_id}:${range.start_line}`;
-  return `${file.path}:${range.start_line}:${range.start_col}`;
-}
+  /* Active rendered graph model */
+  renderedGraph: null,        /* { nodes: Map, edges: Map, rawNodes: [], rawEdges: [] } */
+  nodeElements: new Map(),
+  nodePositions: new Map(),
+  transform: { x: 0, y: 0, scale: 1 },
+  panStart: null
+};
 
-function addSection(parent, label, content) {
-  const section = document.createElement("section");
-  section.className = "section";
-  const heading = document.createElement("h3");
-  heading.textContent = label;
-  section.append(heading, content);
-  parent.appendChild(section);
-}
+const GRAPH_LABELS = {
+  REPO_MODULES: "Module Dependencies",
+  REPO_INCLUDES: "File Include Graph",
+  REPO_SEMANTIC: "File Semantic Dependencies",
+  REPO_CALLS: "Repository Call Graph",
+  MODULE_INTERNAL: "Module Files & Neighbors",
+  MODULE_CALLS: "Module Call Graph",
+  FILE_DEPS: "File Dependency Neighborhood",
+  FILE_SYMBOLS: "File Symbols & Types",
+  SYMBOL_RELATIONS: "Symbol & Type Relationships",
+  SYMBOL_CALLS: "Caller / Callee Neighborhood",
+  CFG: "CFG (Control Flow)",
+  DFG: "DFG (Data Flow)",
+  PDG: "PDG (Program Dependence)",
+  IR: "IR Entity Graph"
+};
 
-function addProperties(parent, entries) {
-  const list = document.createElement("dl");
-  for (const [label, value] of entries) {
-    const term = document.createElement("dt");
-    const detail = document.createElement("dd");
-    term.textContent = label;
-    detail.textContent = value == null || value === "" ? "—" : String(value);
-    list.append(term, detail);
+const EDGE_CATEGORY_LABELS = {
+  include: "File #include",
+  call: "Direct calls",
+  unresolved: "Unresolved / indirect",
+  decl: "Decl ↔ Def / Global ref",
+  type: "Type references",
+  flow: "Control flow",
+  control: "Control dependencies",
+  data: "Data dependencies",
+  memory: "Memory dependencies"
+};
+
+/* ============================================================================
+ * Utilities & Lookup Indexes
+ * ============================================================================ */
+
+function svg(tag, attrs = {}) {
+  const el = document.createElementNS(svgNs, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v != null) el.setAttribute(k, String(v));
   }
-  parent.appendChild(list);
-}
-
-function centerNode(node) {
-  const position = nodePositions.get(String(node.id));
-  if (!position) return;
-  const bounds = canvas.getBoundingClientRect();
-  transform.x = bounds.width / 2 - (position.x + position.width / 2) * transform.scale;
-  transform.y = bounds.height / 2 - (position.y + position.height / 2) * transform.scale;
-  setTransform();
-}
-
-function selectEdge(edge, graph = activeGraph) {
-  const source = graph.entities.find(entity => String(entity.id) === String(edge.source_id));
-  const target = graph.entities.find(entity => String(entity.id) === String(edge.target_id));
-  inspector.replaceChildren();
-  const title = document.createElement("h2");
-  title.textContent = edge.kind || "Edge";
-  inspector.appendChild(title);
-  addProperties(inspector, [
-    ["Edge", edge.id],
-    ["Kind", edge.kind],
-    ["Certainty", edge.certainty],
-    ["Operand", edge.has_operand_index ? edge.operand_index : null],
-    ["Back edge", edge.is_back_edge == null ? null : edge.is_back_edge]
-  ]);
-  const links = document.createElement("div");
-  links.className = "links";
-  for (const [label, entity] of [["Source", source], ["Target", target]]) {
-    if (!entity) continue;
-    const button = document.createElement("button");
-    button.textContent = `${label}: ${entity.name || entity.type} (#${entity.id})`;
-    button.addEventListener("click", () => selectNode(entity, graph, true));
-    links.appendChild(button);
-  }
-  addSection(inspector, "Endpoints", links);
-}
-
-function selectNode(node, graph = activeGraph, focus = false) {
-  for (const element of nodeElements.values()) element.classList.remove("selected");
-  nodeElements.get(String(node.id))?.classList.add("selected");
-  if (focus) centerNode(node);
-  inspector.replaceChildren();
-  const title = document.createElement("h2");
-  title.textContent = node.name || node.type || `Node ${node.id}`;
-  inspector.appendChild(title);
-  addProperties(inspector, [
-    ["Node", node.id],
-    ["Kind", node.type],
-    ["Location", locationFor(node)],
-    ["Block", node.block_id],
-    ["Variable", symbolName(node.variable_id)],
-    ["Operation", node.operation || node.pdg_kind || node.block_kind]
-  ]);
-  if (node.source_text) {
-    const source = document.createElement("pre");
-    source.textContent = node.source_text.trim();
-    addSection(inspector, "Source", source);
-  }
-  const incoming = graph.edges.filter(edge => String(edge.target_id) === String(node.id));
-  const outgoing = graph.edges.filter(edge => String(edge.source_id) === String(node.id));
-  for (const [label, edges, otherId] of [
-    ["Incoming dependencies", incoming, "source_id"],
-    ["Outgoing dependencies", outgoing, "target_id"]
-  ]) {
-    const links = document.createElement("div");
-    links.className = "links";
-    if (!edges.length) {
-      const empty = document.createElement("span");
-      empty.className = "muted";
-      empty.textContent = "None";
-      links.appendChild(empty);
-    }
-    for (const edge of edges) {
-      const related = graph.entities.find(entity => String(entity.id) === String(edge[otherId]));
-      if (!related) continue;
-      const button = document.createElement("button");
-      button.textContent = `${edge.kind}: ${related.name || related.type} (#${related.id})`;
-      button.addEventListener("click", () => selectNode(related, graph, true));
-      links.appendChild(button);
-    }
-    addSection(inspector, label, links);
-  }
-}
-
-function symbolName(id) {
-  if (id == null || Number(id) === 0) return null;
-  const symbol = bundle?.symbols?.find(candidate => String(candidate.id) === String(id));
-  return symbol?.name || id;
-}
-
-function selectSymbol(symbol) {
-  inspector.replaceChildren();
-  const title = document.createElement("h2");
-  title.textContent = symbol.name || `Symbol ${symbol.id}`;
-  inspector.appendChild(title);
-  addProperties(inspector, [
-    ["Symbol ID", symbol.id],
-    ["Kind", symbol.type],
-    ["Linkage", symbol.linkage],
-    ["Storage", symbol.storage_class],
-    ["Type ID", symbol.type_id],
-    ["Definition", symbol.definition_id],
-    ["Location", locationFor(symbol)]
-  ]);
-  const candidates = graphNodes(activeGraph).filter(node =>
-    String(node.variable_id) === String(symbol.id) ||
-    String(node.ir_entity_id) === String(symbol.id));
-  if (candidates.length) {
-    const links = document.createElement("div");
-    links.className = "links";
-    for (const node of candidates) {
-      const button = document.createElement("button");
-      button.textContent = `${node.name || node.type} (#${node.id})`;
-      button.addEventListener("click", () => selectNode(node, activeGraph, true));
-      links.appendChild(button);
-    }
-    addSection(inspector, "Related graph nodes", links);
-  }
-}
-
-function renderSymbols() {
-  const query = symbolSearch.value.trim().toLowerCase();
-  const symbols = (bundle?.symbols || []).filter(symbol =>
-    `${symbol.name || ""} ${symbol.type || ""} ${symbol.linkage || ""}`
-      .toLowerCase().includes(query));
-  symbolList.replaceChildren();
-  if (!symbols.length) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.style.padding = "0 8px";
-    empty.textContent = bundle ? "No matching symbols." : "Load a bundle to list symbols.";
-    symbolList.appendChild(empty);
-    return;
-  }
-  for (const symbol of symbols) {
-    const row = document.createElement("button");
-    row.className = "symbol-row";
-    const name = document.createElement("span");
-    name.className = "symbol-name";
-    name.textContent = symbol.name || `(symbol ${symbol.id})`;
-    const meta = document.createElement("span");
-    meta.className = "symbol-meta";
-    meta.textContent = symbol.type || "";
-    row.append(name, meta);
-    row.addEventListener("click", () => selectSymbol(symbol));
-    symbolList.appendChild(row);
-  }
+  return el;
 }
 
 function setStatus(text, isError = false) {
-  status.textContent = text;
-  status.classList.toggle("error", isError);
+  statusEl.textContent = text;
+  statusEl.classList.toggle("error", isError);
+}
+
+function setTransform() {
+  viewport.setAttribute("transform", `translate(${app.transform.x} ${app.transform.y}) scale(${app.transform.scale})`);
+}
+
+function edgeCategory(kind) {
+  switch (kind) {
+    case "INCLUDE": return "include";
+    case "CALL": return "call";
+    case "UNRESOLVED_CALL":
+    case "INDIRECT_CALL": return "unresolved";
+    case "DECLARES":
+    case "GLOBAL_REF":
+    case "FUNC_REF": return "decl";
+    case "TYPE_REF":
+    case "TYPE_REFERENCE": return "type";
+    case "MEMORY_DEPENDENCY": return "memory";
+    case "CONTROL_DEPENDENCY": return "control";
+    case "CONTROL_FLOW": return "flow";
+    default: return "data";
+  }
+}
+
+function indexProject(project) {
+  project._fileById = new Map((project.files || []).map(f => [Number(f.id), f]));
+  project._dirById = new Map((project.directories || []).map(d => [Number(d.id), d]));
+  project._dirByPath = new Map((project.directories || []).map(d => [d.path, d]));
+  project._symById = new Map((project.symbols || []).map(s => [Number(s.id), s]));
+  project._childrenByDir = new Map();
+  for (const d of project.directories || []) {
+    if (d.parent_id != null) {
+      const list = project._childrenByDir.get(Number(d.parent_id)) || [];
+      list.push(d);
+      project._childrenByDir.set(Number(d.parent_id), list);
+    }
+  }
+}
+
+function getActiveFiles() {
+  return app.project?.files || app.standaloneBundle?.files || [];
+}
+
+function fileById(fileId) {
+  if (fileId == null || Number(fileId) === 0) return null;
+  if (app.project) return app.project._fileById.get(Number(fileId)) || null;
+  return getActiveFiles().find(f => Number(f.id) === Number(fileId)) || null;
+}
+
+function formatLocation(range) {
+  if (!range || !range.file_id) return "No source location";
+  const file = fileById(range.file_id);
+  const path = file ? (file.rel_path || file.path) : `file#${range.file_id}`;
+  return range.start_line ? `${path}:${range.start_line}:${range.start_col || 1}` : path;
+}
+
+function findDirForFile(file) {
+  if (!app.project || !file) return null;
+  return app.project._dirByPath.get(file.dir_path || ".") || app.project._dirByPath.get(".") || null;
+}
+
+function isPathUnderDir(candidateDirPath, ancestorDirPath) {
+  if (ancestorDirPath === ".") return true;
+  return candidateDirPath === ancestorDirPath || candidateDirPath.startsWith(`${ancestorDirPath}/`);
+}
+
+function topModuleAncestor(dirPath, baseDirPath = ".") {
+  if (!app.project) return null;
+  if (dirPath === baseDirPath) return app.project._dirByPath.get(baseDirPath) || null;
+  if (!isPathUnderDir(dirPath, baseDirPath)) {
+    const topSeg = dirPath.split("/")[0];
+    return app.project._dirByPath.get(topSeg) || app.project._dirByPath.get(dirPath) || null;
+  }
+  const suffix = baseDirPath === "." ? dirPath : dirPath.slice(baseDirPath.length + 1);
+  const firstSeg = suffix.split("/")[0];
+  const childPath = baseDirPath === "." ? firstSeg : `${baseDirPath}/${firstSeg}`;
+  return app.project._dirByPath.get(childPath) || app.project._dirByPath.get(dirPath) || null;
+}
+
+function findSymbol(symId, fnBundle = null) {
+  if (symId == null || Number(symId) === 0) return null;
+  const local = fnBundle?.symbols?.find(s => Number(s.id) === Number(symId));
+  if (local) return local;
+  return app.project?._symById.get(Number(symId)) || null;
+}
+
+/* ============================================================================
+ * Available Graph Kinds per Level (Capability-Gated: UNKNOWN != NONE)
+ * ============================================================================ */
+
+function availableGraphsForView(level, scopeId, fnBundle = null) {
+  if (level === "LEGACY") {
+    const b = app.standaloneBundle;
+    if (!b?.graphs) return [];
+    return Object.keys(b.graphs).filter(k => Array.isArray(b.graphs[k]?.entities));
+  }
+
+  if (level === "FUNCTION") {
+    if (fnBundle?.graphs) {
+      return ["CFG", "DFG", "PDG"].filter(k => Array.isArray(fnBundle.graphs[k]?.entities));
+    }
+    const sym = findSymbol(scopeId);
+    return sym?.available_graphs || [];
+  }
+
+  const st = app.project?.analysis_state || {};
+  if (level === "REPOSITORY") {
+    const kinds = ["REPO_MODULES"];
+    if (st.includes_extracted) kinds.push("REPO_INCLUDES");
+    if (st.symbols_reconciled || st.calls_resolved) kinds.push("REPO_SEMANTIC");
+    if (st.calls_resolved) kinds.push("REPO_CALLS");
+    return kinds;
+  }
+
+  if (level === "MODULE") {
+    const kinds = ["MODULE_INTERNAL"];
+    if (st.calls_resolved) kinds.push("MODULE_CALLS");
+    return kinds;
+  }
+
+  if (level === "FILE") {
+    const kinds = [];
+    if (st.includes_extracted || st.symbols_reconciled || st.calls_resolved) {
+      kinds.push("FILE_DEPS");
+    }
+    kinds.push("FILE_SYMBOLS");
+    return kinds;
+  }
+
+  if (level === "SYMBOL") {
+    const sym = findSymbol(scopeId);
+    const kinds = ["SYMBOL_RELATIONS"];
+    if (st.calls_resolved && sym && (sym.type === "FUNCTION_DEF" || sym.type === "FUNCTION_DECL")) {
+      kinds.unshift("SYMBOL_CALLS");
+    }
+    return kinds;
+  }
+
+  return [];
+}
+
+/* ============================================================================
+ * Graph Builders for Levels 1–3 (From Project Index)
+ * ============================================================================ */
+
+function buildRepoModulesGraph() {
+  const p = app.project;
+  const rootDir = p._dirByPath.get(".");
+  const childDirs = (rootDir ? (p._childrenByDir.get(rootDir.id) || []) : []);
+
+  /* If flat single-directory repository, show files inside root directory directly */
+  if (childDirs.length === 0) {
+    return buildModuleInternalGraph(rootDir ? rootDir.id : 1);
+  }
+
+  const nodes = [];
+  const nodeMap = new Map();
+
+  for (const d of childDirs) {
+    const id = `dir:${d.id}`;
+    const n = {
+      id,
+      rawId: d.id,
+      entityKind: "DIRECTORY",
+      badge: "MODULE",
+      cssClass: "module",
+      title: `${d.name}/`,
+      subtitle: `${d.total_file_count} files · ${d.function_count} fns`,
+      sourceLabel: d.path,
+      data: d
+    };
+    nodes.push(n);
+    nodeMap.set(id, n);
+  }
+
+  /* Include root-level files if any sit directly in "." */
+  for (const fid of rootDir?.file_ids || []) {
+    const f = p._fileById.get(Number(fid));
+    if (!f) continue;
+    const id = `file:${f.id}`;
+    const n = makeFileGraphNode(f);
+    nodes.push(n);
+    nodeMap.set(id, n);
+  }
+
+  const edgeAgg = new Map();
+  for (const fe of p.file_edges || []) {
+    const sf = p._fileById.get(Number(fe.source_file_id));
+    const tf = p._fileById.get(Number(fe.target_file_id));
+    if (!sf || !tf) continue;
+    const sEndpoint = sf.dir_path === "." ? `file:${sf.id}` : `dir:${topModuleAncestor(sf.dir_path, ".")?.id}`;
+    const tEndpoint = tf.dir_path === "." ? `file:${tf.id}` : `dir:${topModuleAncestor(tf.dir_path, ".")?.id}`;
+    if (!nodeMap.has(sEndpoint) || !nodeMap.has(tEndpoint) || sEndpoint === tEndpoint) continue;
+    const key = `${sEndpoint}->${tEndpoint}:${fe.kind}`;
+    const cur = edgeAgg.get(key) || {
+      id: `me:${edgeAgg.size + 1}`,
+      source_id: sEndpoint,
+      target_id: tEndpoint,
+      kind: fe.kind,
+      certainty: "CONFIRMED",
+      weight: 0
+    };
+    cur.weight += fe.weight || 1;
+    edgeAgg.set(key, cur);
+  }
+
+  return {
+    direction: "RIGHT",
+    nodes,
+    edges: [...edgeAgg.values()].map(e => ({
+      ...e,
+      label: e.weight > 1 ? `${e.kind} (×${e.weight})` : e.kind
+    })),
+    emptyMessage: "0 cross-module dependencies confirmed."
+  };
+}
+
+function makeFileGraphNode(file, parentGroupId = null) {
+  const isHdr = file.role === "HEADER";
+  return {
+    id: `file:${file.id}`,
+    parentId: parentGroupId,
+    rawId: file.id,
+    entityKind: "FILE",
+    badge: `${file.role}${file.status !== "VALID" ? ` · ${file.status}` : ""}`,
+    cssClass: file.status === "FAILED" ? "external" : (isHdr ? "file-hdr" : "file-src"),
+    title: file.rel_path.split("/").pop(),
+    subtitle: `${file.rel_path} (${file.function_count} fn, ${file.symbol_count} sym)`,
+    sourceLabel: file.rel_path,
+    data: file
+  };
+}
+
+function buildRepoFileGraph(mode) {
+  const p = app.project;
+  const nodes = (p.files || []).map(f => makeFileGraphNode(f));
+  const edges = [];
+
+  if (mode === "INCLUDE") {
+    const extNodes = new Map();
+    for (const inc of p.file_includes || []) {
+      const srcId = `file:${inc.source_file_id}`;
+      if (inc.resolution === "RESOLVED" && inc.target_file_id) {
+        edges.push({
+          id: `inc:${inc.id}`,
+          source_id: srcId,
+          target_id: `file:${inc.target_file_id}`,
+          kind: "INCLUDE",
+          certainty: "CONFIRMED",
+          label: `#include (L${inc.line})`,
+          data: inc
+        });
+      } else {
+        const extKey = `extinc:${inc.resolution}:${inc.raw_path}`;
+        if (!extNodes.has(extKey)) {
+          const n = {
+            id: extKey,
+            entityKind: "EXTERNAL_HEADER",
+            badge: inc.resolution === "EXTERNAL_SYSTEM" ? "SYSTEM HEADER" : "UNRESOLVED INCLUDE",
+            cssClass: "external",
+            title: inc.include_kind === "SYSTEM" ? `<${inc.raw_path}>` : `"${inc.raw_path}"`,
+            subtitle: inc.resolution,
+            sourceLabel: inc.raw_path,
+            data: inc
+          };
+          extNodes.set(extKey, n);
+          nodes.push(n);
+        }
+        edges.push({
+          id: `inc:${inc.id}`,
+          source_id: srcId,
+          target_id: extKey,
+          kind: inc.resolution === "UNRESOLVED" ? "UNRESOLVED_CALL" : "INCLUDE",
+          certainty: inc.resolution === "UNRESOLVED" ? "UNRESOLVED" : "CONFIRMED",
+          label: inc.resolution === "UNRESOLVED" ? "UNRESOLVED" : "SYSTEM",
+          data: inc
+        });
+      }
+    }
+  } else {
+    for (const fe of p.file_edges || []) {
+      if (fe.kind === "INCLUDE") continue;
+      edges.push({
+        id: `fe:${fe.id}`,
+        source_id: `file:${fe.source_file_id}`,
+        target_id: `file:${fe.target_file_id}`,
+        kind: fe.kind,
+        certainty: "CONFIRMED",
+        weight: fe.weight,
+        label: fe.weight > 1 ? `${fe.kind} (×${fe.weight})` : fe.kind,
+        data: fe
+      });
+    }
+  }
+
+  return {
+    direction: "RIGHT",
+    nodes,
+    edges,
+    emptyMessage: mode === "INCLUDE"
+      ? "0 #include directives found across scanned files (NONE)."
+      : "0 cross-file semantic dependencies confirmed (NONE)."
+  };
+}
+
+function makeSymbolGraphNode(sym, parentGroupId = null) {
+  const file = fileById(sym.file_id);
+  const isFn = sym.type === "FUNCTION_DEF" || sym.type === "FUNCTION_DECL";
+  const isType = sym.type === "STRUCT_DEF" || sym.type === "UNION_DEF" ||
+                 sym.type === "ENUM_DEF" || sym.type === "TYPEDEF";
+  let css = "";
+  if (sym.resolution_status === "UNRESOLVED") css = "external";
+  else if (isFn) css = "fn-def";
+  else if (isType) css = "type-def";
+
+  return {
+    id: `sym:${sym.id}`,
+    parentId: parentGroupId,
+    rawId: sym.id,
+    entityKind: "SYMBOL",
+    badge: `${sym.type}${sym.linkage && sym.linkage !== "NONE" ? ` · ${sym.linkage}` : ""}`,
+    cssClass: css,
+    title: sym.name || `<anon #${sym.id}>`,
+    subtitle: sym.type_repr || (file ? file.rel_path : ""),
+    sourceLabel: `${file ? file.rel_path : ""}:${sym.source_range?.start_line || ""}`,
+    data: sym
+  };
+}
+
+function buildCallGraph(filterFn) {
+  const p = app.project;
+  const nodes = [];
+  const includedIds = new Set();
+
+  for (const sym of p.symbols || []) {
+    if ((sym.type === "FUNCTION_DEF" || sym.type === "FUNCTION_DECL") && filterFn(sym)) {
+      includedIds.add(Number(sym.id));
+    }
+  }
+
+  /* Include 1-hop call neighbors */
+  const relevantEdges = [];
+  for (const se of p.symbol_edges || []) {
+    if (se.kind !== "CALL" && se.kind !== "UNRESOLVED_CALL" && se.kind !== "INDIRECT_CALL") continue;
+    const srcIn = includedIds.has(Number(se.source_id));
+    const dstIn = se.target_id != null && includedIds.has(Number(se.target_id));
+    if (!srcIn && !dstIn) continue;
+    relevantEdges.push(se);
+    includedIds.add(Number(se.source_id));
+    if (se.target_id != null) includedIds.add(Number(se.target_id));
+  }
+
+  for (const id of includedIds) {
+    const sym = p._symById.get(id);
+    if (sym) nodes.push(makeSymbolGraphNode(sym));
+  }
+
+  const extTargets = new Map();
+  const edges = [];
+  for (const se of relevantEdges) {
+    let targetNodeId;
+    if (se.target_id != null && p._symById.has(Number(se.target_id))) {
+      targetNodeId = `sym:${se.target_id}`;
+    } else {
+      const key = `extfn:${se.kind}:${se.target_name || "indirect"}`;
+      if (!extTargets.has(key)) {
+        const extNode = {
+          id: key,
+          entityKind: "EXTERNAL_CALLEE",
+          badge: se.kind === "INDIRECT_CALL" ? "INDIRECT CALL" : "EXTERNAL / UNRESOLVED",
+          cssClass: "external",
+          title: `${se.target_name || "<indirect>"}()`,
+          subtitle: se.certainty,
+          sourceLabel: se.target_name || "<indirect>",
+          data: se
+        };
+        extTargets.set(key, extNode);
+        nodes.push(extNode);
+      }
+      targetNodeId = key;
+    }
+    edges.push({
+      id: `se:${se.id}`,
+      source_id: `sym:${se.source_id}`,
+      target_id: targetNodeId,
+      kind: se.kind,
+      certainty: se.certainty,
+      label: se.kind === "CALL" ? "" : se.kind,
+      data: se
+    });
+  }
+
+  return {
+    direction: "RIGHT",
+    nodes,
+    edges,
+    emptyMessage: "0 call relationships found in this scope."
+  };
+}
+
+function buildModuleInternalGraph(dirId) {
+  const p = app.project;
+  const dir = p._dirById.get(Number(dirId)) || p._dirByPath.get(".");
+  if (!dir) return { direction: "RIGHT", nodes: [], edges: [] };
+
+  const groupId = `group:dir:${dir.id}`;
+  const groups = [{
+    id: groupId,
+    title: dir.path === "." ? "Repository Root (.)" : `Module: ${dir.path}/`,
+    subtitle: `${dir.total_file_count} files · ${dir.function_count} functions`,
+    data: dir,
+    entityKind: "DIRECTORY"
+  }];
+
+  const internalFiles = (p.files || []).filter(f => isPathUnderDir(f.dir_path, dir.path));
+  const internalSet = new Set(internalFiles.map(f => Number(f.id)));
+  const nodes = internalFiles.map(f => makeFileGraphNode(f, groupId));
+  const nodeIds = new Set(nodes.map(n => n.id));
+  const edges = [];
+
+  for (const fe of p.file_edges || []) {
+    const sIn = internalSet.has(Number(fe.source_file_id));
+    const tIn = internalSet.has(Number(fe.target_file_id));
+    if (!sIn && !tIn) continue;
+
+    for (const fid of [fe.source_file_id, fe.target_file_id]) {
+      const key = `file:${fid}`;
+      if (!nodeIds.has(key)) {
+        const extFile = p._fileById.get(Number(fid));
+        if (extFile) {
+          nodes.push(makeFileGraphNode(extFile, null));
+          nodeIds.add(key);
+        }
+      }
+    }
+
+    edges.push({
+      id: `fe:${fe.id}`,
+      source_id: `file:${fe.source_file_id}`,
+      target_id: `file:${fe.target_file_id}`,
+      kind: fe.kind,
+      certainty: "CONFIRMED",
+      weight: fe.weight,
+      label: fe.weight > 1 ? `${fe.kind} (×${fe.weight})` : fe.kind,
+      data: fe
+    });
+  }
+
+  return {
+    direction: "RIGHT",
+    groups,
+    nodes,
+    edges,
+    emptyMessage: "No files in this module."
+  };
+}
+
+function buildFileDepsGraph(fileId) {
+  const p = app.project;
+  const centerFile = p._fileById.get(Number(fileId));
+  if (!centerFile) return { direction: "RIGHT", nodes: [], edges: [] };
+
+  const nodes = [makeFileGraphNode(centerFile)];
+  const nodeIds = new Set([`file:${centerFile.id}`]);
+  const edges = [];
+
+  const ensureFile = fid => {
+    const key = `file:${fid}`;
+    if (!nodeIds.has(key)) {
+      const f = p._fileById.get(Number(fid));
+      if (f) {
+        nodes.push(makeFileGraphNode(f));
+        nodeIds.add(key);
+      }
+    }
+    return key;
+  };
+
+  /* Syntactic includes in/out */
+  for (const inc of p.file_includes || []) {
+    if (Number(inc.source_file_id) === Number(fileId)) {
+      if (inc.resolution === "RESOLVED" && inc.target_file_id) {
+        const dst = ensureFile(inc.target_file_id);
+        edges.push({
+          id: `inc:${inc.id}`,
+          source_id: `file:${fileId}`,
+          target_id: dst,
+          kind: "INCLUDE",
+          certainty: "CONFIRMED",
+          label: `#include L${inc.line}`,
+          data: inc
+        });
+      } else {
+        const extId = `extinc:${inc.id}`;
+        nodes.push({
+          id: extId,
+          entityKind: "EXTERNAL_HEADER",
+          badge: inc.resolution,
+          cssClass: "external",
+          title: inc.include_kind === "SYSTEM" ? `<${inc.raw_path}>` : `"${inc.raw_path}"`,
+          subtitle: `Line ${inc.line}`,
+          sourceLabel: inc.raw_path,
+          data: inc
+        });
+        edges.push({
+          id: `inc:${inc.id}`,
+          source_id: `file:${fileId}`,
+          target_id: extId,
+          kind: inc.resolution === "UNRESOLVED" ? "UNRESOLVED_CALL" : "INCLUDE",
+          certainty: inc.resolution === "UNRESOLVED" ? "UNRESOLVED" : "CONFIRMED",
+          label: inc.resolution,
+          data: inc
+        });
+      }
+    } else if (Number(inc.target_file_id) === Number(fileId)) {
+      const src = ensureFile(inc.source_file_id);
+      edges.push({
+        id: `inc:${inc.id}`,
+        source_id: src,
+        target_id: `file:${fileId}`,
+        kind: "INCLUDE",
+        certainty: "CONFIRMED",
+        label: `#include L${inc.line}`,
+        data: inc
+      });
+    }
+  }
+
+  /* Semantic cross-file edges in/out */
+  for (const fe of p.file_edges || []) {
+    if (fe.kind === "INCLUDE") continue;
+    if (Number(fe.source_file_id) === Number(fileId) || Number(fe.target_file_id) === Number(fileId)) {
+      const s = ensureFile(fe.source_file_id);
+      const t = ensureFile(fe.target_file_id);
+      edges.push({
+        id: `fe:${fe.id}`,
+        source_id: s,
+        target_id: t,
+        kind: fe.kind,
+        certainty: "CONFIRMED",
+        weight: fe.weight,
+        label: fe.weight > 1 ? `${fe.kind} (×${fe.weight})` : fe.kind,
+        data: fe
+      });
+    }
+  }
+
+  return { direction: "RIGHT", nodes, edges };
+}
+
+function buildSymbolNeighborhoodGraph(seedSymIds, titleGroupFile = null) {
+  const p = app.project;
+  const seedSet = new Set(seedSymIds.map(Number));
+  const groups = [];
+  const groupSet = new Set();
+  const nodeMap = new Map();
+  const edges = [];
+
+  /* Add top-level symbols & record containers */
+  const addSymNode = sym => {
+    if (!sym) return null;
+    if (sym.parent_id != null && p._symById.has(Number(sym.parent_id))) {
+      const parentSym = p._symById.get(Number(sym.parent_id));
+      const gid = `group:sym:${parentSym.id}`;
+      if (!groupSet.has(gid)) {
+        groupSet.add(gid);
+        groups.push({
+          id: gid,
+          title: `${parentSym.type}: ${parentSym.name}`,
+          subtitle: formatLocation(parentSym.source_range),
+          entityKind: "SYMBOL",
+          rawId: parentSym.id,
+          data: parentSym
+        });
+      }
+      const n = makeSymbolGraphNode(sym, gid);
+      nodeMap.set(n.id, n);
+      return n.id;
+    }
+    const n = makeSymbolGraphNode(sym, null);
+    nodeMap.set(n.id, n);
+    return n.id;
+  };
+
+  for (const id of seedSet) {
+    const sym = p._symById.get(id);
+    if (!sym) continue;
+    /* Check if this record has fields/members */
+    const members = (p.symbols || []).filter(s => Number(s.parent_id) === id);
+    if (members.length > 0) {
+      for (const m of members) addSymNode(m);
+    } else {
+      addSymNode(sym);
+    }
+  }
+
+  const endpointIdFor = symId => {
+    const gid = `group:sym:${symId}`;
+    if (groupSet.has(gid)) return gid;
+    const sym = p._symById.get(Number(symId));
+    return sym ? addSymNode(sym) : null;
+  };
+
+  const extCalleeMap = new Map();
+  for (const se of p.symbol_edges || []) {
+    const sMatch = seedSet.has(Number(se.source_id));
+    const tMatch = se.target_id != null && seedSet.has(Number(se.target_id));
+    if (!sMatch && !tMatch) continue;
+
+    const srcId = endpointIdFor(se.source_id);
+    let dstId = se.target_id != null ? endpointIdFor(se.target_id) : null;
+    if (!dstId) {
+      const key = `extsym:${se.kind}:${se.target_name || "indirect"}`;
+      if (!extCalleeMap.has(key)) {
+        const ext = {
+          id: key,
+          entityKind: "EXTERNAL_CALLEE",
+          badge: se.kind,
+          cssClass: "external",
+          title: `${se.target_name || "<indirect>"}()`,
+          subtitle: se.certainty,
+          sourceLabel: se.target_name || "<indirect>",
+          data: se
+        };
+        extCalleeMap.set(key, ext);
+        nodeMap.set(key, ext);
+      }
+      dstId = key;
+    }
+    if (srcId && dstId && srcId !== dstId) {
+      edges.push({
+        id: `se:${se.id}`,
+        source_id: srcId,
+        target_id: dstId,
+        kind: se.kind,
+        certainty: se.certainty,
+        label: se.kind,
+        data: se
+      });
+    }
+  }
+
+  return {
+    direction: "RIGHT",
+    groups,
+    nodes: [...nodeMap.values()],
+    edges,
+    emptyMessage: titleGroupFile
+      ? `No symbols extracted in ${titleGroupFile.rel_path}.`
+      : "No symbol relationships found."
+  };
+}
+
+/* ============================================================================
+ * Level 4 / Legacy Intraprocedural Graph Builder (CFG / DFG / PDG / IR)
+ * ============================================================================ */
+
+function isSyntheticWrapperFunction(graph) {
+  const entities = graph.entities || [];
+  const topFns = entities.filter(e => e.type === "FUNCTION_DEF" && e.parent_id == null);
+  if (topFns.length !== 1 || entities.length <= 1) return false;
+  const wrapperId = String(topFns[0].id);
+  return entities.every(e => String(e.id) === wrapperId || String(e.parent_id) === wrapperId);
+}
+
+function buildFunctionOrLegacyGraph(bundleData, kind) {
+  const rawGraph = bundleData.graphs?.[kind] || bundleData;
+  if (!rawGraph || !Array.isArray(rawGraph.entities) || !Array.isArray(rawGraph.edges)) {
+    throw new Error(`Graph '${kind}' is missing entities or edges.`);
+  }
+  const stripWrapper = isSyntheticWrapperFunction(rawGraph);
+  const rawEntities = stripWrapper
+    ? rawGraph.entities.filter(e => e.type !== "FUNCTION_DEF" || e.parent_id != null)
+    : rawGraph.entities;
+
+  const nodes = rawEntities.map(e => {
+    const isEntry = e.type.includes("ENTRY") || e.block_kind === "ENTRY";
+    const isExit = e.block_kind === "EXIT";
+    const isUnres = e.type === "CFG_UNRESOLVED" || e.block_kind === "UNKNOWN";
+    const isControl = e.type.includes("CONTROL") ||
+      (e.type === "CFG_BLOCK" && (e.block_kind === "ENTRY" || e.block_kind === "EXIT"));
+
+    let css = "";
+    if (isEntry) css = "entry";
+    else if (isUnres) css = "external";
+    else if (isControl || isExit) css = "control";
+    else if (e.type === "FUNCTION_DEF") css = "fn-def";
+    else if (e.type === "STRUCT_DEF" || e.type === "TYPEDEF") css = "type-def";
+
+    return {
+      id: String(e.id),
+      rawId: e.id,
+      entityKind: "GRAPH_NODE",
+      badge: `${e.id} · ${e.type}${e.type_repr ? ` · ${e.type_repr}` : ""}`,
+      cssClass: css,
+      title: e.name || e.operation || e.type,
+      subtitle: formatLocation(e.source_range),
+      sourceLabel: e.source_text ? e.source_text.trim().replace(/\s+/g, " ") : (e.name || e.type),
+      data: e,
+      bundle: bundleData
+    };
+  });
+
+  const validIds = new Set(nodes.map(n => n.id));
+  const edges = rawGraph.edges
+    .filter(edge => validIds.has(String(edge.source_id)) && validIds.has(String(edge.target_id)))
+    .map(edge => {
+      let lbl = "";
+      if (edge.edge_type && edge.edge_type !== "UNCONDITIONAL") lbl = edge.edge_type;
+      else if (edge.control_edge_type && edge.control_edge_type !== "NONE" && edge.control_edge_type !== "UNCONDITIONAL") {
+        lbl = edge.control_edge_type;
+      } else if (edge.alias_kind && edge.alias_kind !== "NONE") {
+        lbl = edge.alias_kind;
+      }
+      return {
+        id: String(edge.id),
+        source_id: String(edge.source_id),
+        target_id: String(edge.target_id),
+        kind: edge.kind,
+        certainty: edge.certainty,
+        label: lbl,
+        data: edge,
+        bundle: bundleData
+      };
+    });
+
+  return {
+    direction: kind === "CFG" ? "DOWN" : "RIGHT",
+    groups: [],
+    nodes,
+    edges,
+    bundle: bundleData
+  };
+}
+
+/* ============================================================================
+ * ELK Layout & SVG Rendering (Flat & Compound Containers)
+ * ============================================================================ */
+
+function sectionBends(sec) {
+  return Array.isArray(sec.bendPoints) ? sec.bendPoints : [];
 }
 
 function fitGraph(width, height) {
   const bounds = canvas.getBoundingClientRect();
-  const margin = 52;
-  transform.scale = Math.min(
+  const margin = 48;
+  app.transform.scale = Math.min(
     (bounds.width - margin * 2) / Math.max(width, 1),
     (bounds.height - margin * 2) / Math.max(height, 1),
-    1
+    1.05
   );
-  transform.scale = Math.max(transform.scale, 0.03);
-  transform.x = (bounds.width - width * transform.scale) / 2;
-  transform.y = (bounds.height - height * transform.scale) / 2;
+  app.transform.scale = Math.max(app.transform.scale, 0.04);
+  app.transform.x = (bounds.width - width * app.transform.scale) / 2;
+  app.transform.y = (bounds.height - height * app.transform.scale) / 2;
   setTransform();
 }
 
-function labelFor(entity) {
-  if (labelMode.value === "source" && entity.source_text) {
-    return entity.source_text.trim().replace(/\s+/g, " ");
-  }
-  return entity.name || entity.operation || entity.type;
+function centerOnNode(nodeId) {
+  const pos = app.nodePositions.get(String(nodeId));
+  if (!pos) return;
+  const bounds = canvas.getBoundingClientRect();
+  app.transform.x = bounds.width / 2 - (pos.x + pos.width / 2) * app.transform.scale;
+  app.transform.y = bounds.height / 2 - (pos.y + pos.height / 2) * app.transform.scale;
+  setTransform();
 }
 
-async function renderGraph(kind) {
-  if (typeof ELK === "undefined") {
-    throw new Error("ELK.js did not load; serve the viewer with internet access.");
-  }
-  const graph = bundle.graphs?.[kind] || bundle;
-  if (!graph || !Array.isArray(graph.entities) || !Array.isArray(graph.edges)) {
-    throw new Error(`The ${kind} graph is missing nodes or edges.`);
-  }
-  const entities = graphNodes(graph);
-  if (!entities.length) throw new Error(`The ${kind} graph contains no nodes.`);
-  const ids = new Set(entities.map(entity => String(entity.id)));
-  const edges = graph.edges.filter(edge =>
-    ids.has(String(edge.source_id)) && ids.has(String(edge.target_id)));
-  const categories = [...new Set(edges.map(edge => category(edge.kind)))];
+function populateEdgeFilter(edges) {
+  const cats = [...new Set(edges.map(e => edgeCategory(e.kind)))];
   edgeFilter.replaceChildren();
-  const allOption = document.createElement("option");
-  allOption.value = "all";
-  allOption.textContent = "All edges";
-  edgeFilter.appendChild(allOption);
-  for (const key of categories) {
-    const option = document.createElement("option");
-    option.value = key;
-    option.textContent = ({
-      data: "Data dependencies",
-      memory: "Memory dependencies",
-      control: "Control dependencies",
-      flow: "Control flow"
-    })[key];
-    edgeFilter.appendChild(option);
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = `All edges (${edges.length})`;
+  edgeFilter.appendChild(allOpt);
+  for (const cat of cats) {
+    const count = edges.filter(e => edgeCategory(e.kind) === cat).length;
+    const opt = document.createElement("option");
+    opt.value = cat;
+    opt.textContent = `${EDGE_CATEGORY_LABELS[cat] || cat} (${count})`;
+    edgeFilter.appendChild(opt);
   }
-  edgeFilter.disabled = categories.length === 0;
-  labelMode.disabled = false;
-  graphSelect.disabled = false;
-  document.getElementById("fit-button").disabled = false;
-  document.getElementById("reset-button").disabled = false;
+  edgeFilter.disabled = cats.length === 0;
+}
+
+function applyEdgeFilter() {
+  const val = edgeFilter.value;
+  for (const path of viewport.querySelectorAll(".edge")) {
+    const show = val === "all" || path.classList.contains(val);
+    path.style.display = show ? "" : "none";
+  }
+  for (const lbl of viewport.querySelectorAll(".edge-label")) {
+    const show = val === "all" || lbl.dataset.cat === val;
+    lbl.style.display = show ? "" : "none";
+  }
+}
+
+async function renderGraphModel(model, preserveTransform = null) {
+  if (typeof ELK === "undefined") {
+    throw new Error("ELK.js did not load; check network access to cdn.jsdelivr.net.");
+  }
+
+  viewport.replaceChildren();
+  app.nodeElements.clear();
+  app.nodePositions.clear();
+
+  const groups = model.groups || [];
+  const nodes = model.nodes || [];
+  const edges = model.edges || [];
+
+  populateEdgeFilter(edges);
+  labelMode.disabled = nodes.length === 0;
+  document.getElementById("fit-button").disabled = nodes.length === 0;
+  document.getElementById("reset-button").disabled = nodes.length === 0;
+
+  if (nodes.length === 0 && groups.length === 0) {
+    emptyEl.hidden = false;
+    emptyEl.textContent = model.emptyMessage || "No nodes in this view.";
+    setStatus("0 nodes · 0 edges");
+    app.renderedGraph = { nodes: new Map(), edges: new Map(), rawNodes: [], rawEdges: [] };
+    return;
+  }
+  emptyEl.hidden = true;
+
+  const groupMap = new Map();
+  for (const g of groups) {
+    groupMap.set(g.id, {
+      id: g.id,
+      layoutOptions: {
+        "elk.padding": "[top=44,left=18,bottom=18,right=18]",
+        "elk.spacing.nodeNode": "24",
+        "elk.spacing.edgeNode": "18",
+        "elk.spacing.edgeEdge": "12",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "48",
+        "elk.layered.spacing.edgeNodeBetweenLayers": "20",
+        "elk.layered.spacing.edgeEdgeBetweenLayers": "12"
+      },
+      children: [],
+      edges: []
+    });
+  }
+
+  const parentByNodeId = new Map();
+  const topChildren = [...groupMap.values()];
+  for (const n of nodes) {
+    const elkNode = {
+      id: n.id,
+      width: 235,
+      height: 70
+    };
+    if (n.parentId && groupMap.has(n.parentId)) {
+      groupMap.get(n.parentId).children.push(elkNode);
+      parentByNodeId.set(n.id, n.parentId);
+    } else {
+      topChildren.push(elkNode);
+    }
+  }
+
+  const allValidIds = new Set([...groupMap.keys(), ...nodes.map(n => n.id)]);
+  const validEdges = edges.filter(e => allValidIds.has(e.source_id) && allValidIds.has(e.target_id));
+  const rootElkEdges = [];
+  for (const e of validEdges) {
+    const elkEdge = {
+      id: e.id,
+      sources: [e.source_id],
+      targets: [e.target_id]
+    };
+    const srcParent = parentByNodeId.get(e.source_id) || null;
+    const dstParent = parentByNodeId.get(e.target_id) || null;
+    if (srcParent && srcParent === dstParent && groupMap.has(srcParent)) {
+      groupMap.get(srcParent).edges.push(elkEdge);
+    } else {
+      rootElkEdges.push(elkEdge);
+    }
+  }
 
   const elkGraph = {
-    id: kind.toLowerCase(),
+    id: "imus_root",
     layoutOptions: {
       "elk.algorithm": "layered",
-      "elk.direction": "RIGHT",
+      "elk.direction": model.direction || "RIGHT",
+      "elk.hierarchyHandling": "INCLUDE_CHILDREN",
       "elk.edgeRouting": "ORTHOGONAL",
-      "elk.spacing.nodeNode": "22",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "44"
+      "elk.spacing.nodeNode": "28",
+      "elk.spacing.edgeNode": "20",
+      "elk.spacing.edgeEdge": "14",
+      "elk.layered.spacing.nodeNodeBetweenLayers": "56",
+      "elk.layered.spacing.edgeNodeBetweenLayers": "22",
+      "elk.layered.spacing.edgeEdgeBetweenLayers": "14",
+      "elk.layered.cycleBreaking.strategy": "GREEDY"
     },
-    children: entities.map(entity => ({
-      id: String(entity.id),
-      width: kind === "CFG" ? 205 : 225,
-      height: 72
-    })),
-    edges: edges.map(edge => ({
-      id: String(edge.id),
-      sources: [String(edge.source_id)],
-      targets: [String(edge.target_id)]
-    }))
+    children: topChildren,
+    edges: rootElkEdges
   };
+
   const layout = await new ELK().layout(elkGraph);
-  viewport.replaceChildren();
-  nodeElements.clear();
-  nodePositions.clear();
-  const laidOutNodes = new Map((layout.children || []).map(node => [node.id, node]));
-  const entityById = new Map(entities.map(entity => [String(entity.id), entity]));
-  const edgeById = new Map(edges.map(edge => [String(edge.id), edge]));
 
-  for (const laidOutEdge of layout.edges || []) {
-    const edge = edgeById.get(laidOutEdge.id);
-    if (!edge) continue;
-    const edgeCategory = category(edge.kind);
-    for (const section of laidOutEdge.sections || []) {
-      const points = [section.startPoint, ...(section.bendPoints || []), section.endPoint];
-      const d = points.map((point, index) =>
-        `${index ? "L" : "M"} ${point.x} ${point.y}`).join(" ");
-      const path = svg("path", {
-        d,
-        class: `edge ${edgeCategory}`,
-        "marker-end": `url(#arrow-${edgeCategory})`
-      });
-      path.addEventListener("click", event => {
-        event.stopPropagation();
-        selectEdge(edge, graph);
-      });
-      viewport.appendChild(path);
+  /* Index absolute positions recursively */
+  function indexPositions(container, ox = 0, oy = 0) {
+    for (const child of container.children || []) {
+      const x = ox + (child.x || 0);
+      const y = oy + (child.y || 0);
+      app.nodePositions.set(child.id, { x, y, width: child.width || 235, height: child.height || 70 });
+      indexPositions(child, x, y);
     }
   }
+  indexPositions(layout);
 
-  for (const entity of entities) {
-    const position = laidOutNodes.get(String(entity.id));
-    if (!position) continue;
-    const isEntry = entity.type.includes("ENTRY");
-    const isControl = entity.type.includes("CONTROL") ||
-      entity.type === "CFG_BLOCK" && entity.block_kind !== "BASIC";
-    const group = svg("g", {
-      class: `node${isEntry ? " entry" : ""}${isControl ? " control" : ""}`,
-      transform: `translate(${position.x} ${position.y})`,
+  const nodeById = new Map([
+    ...groups.map(g => [g.id, g]),
+    ...nodes.map(n => [n.id, n])
+  ]);
+  const edgeById = new Map(validEdges.map(e => [e.id, e]));
+  app.renderedGraph = { nodes: nodeById, edges: edgeById, rawNodes: nodes, rawEdges: validEdges, groups };
+
+  /* 1. Draw compound group containers first */
+  for (const g of groups) {
+    const pos = app.nodePositions.get(g.id);
+    if (!pos) continue;
+    const gEl = svg("g", {
+      class: "group-node",
+      transform: `translate(${pos.x} ${pos.y})`
+    });
+    gEl.appendChild(svg("rect", { width: pos.width, height: pos.height, rx: 10 }));
+    const title = svg("text", { x: 14, y: 20, class: "group-title" });
+    title.textContent = g.title;
+    gEl.appendChild(title);
+    const sub = svg("text", { x: 14, y: 34, class: "group-sub" });
+    sub.textContent = g.subtitle || "";
+    gEl.appendChild(sub);
+    gEl.addEventListener("click", ev => {
+      ev.stopPropagation();
+      inspectGraphItem(g);
+    });
+    viewport.appendChild(gEl);
+    app.nodeElements.set(g.id, gEl);
+  }
+
+  /* 2. Draw leaf nodes before edges so orthogonal routes never disappear behind opaque cards */
+  for (const n of nodes) {
+    const pos = app.nodePositions.get(n.id);
+    if (!pos) continue;
+    const gEl = svg("g", {
+      class: `node${n.cssClass ? ` ${n.cssClass}` : ""}`,
+      transform: `translate(${pos.x} ${pos.y})`,
       tabindex: "0",
-      role: "button",
-      "aria-label": `${entity.type}: ${entity.name || entity.id}`
+      role: "button"
     });
-    group.appendChild(svg("rect", { width: position.width, height: position.height, rx: 6 }));
-    const kindText = svg("text", { x: 10, y: 18, class: "node-kind" });
-    kindText.textContent = `${entity.id} · ${entity.type}`;
-    group.appendChild(kindText);
-    const label = svg("text", { x: 10, y: 42, class: "node-label" });
-    const fullLabel = labelFor(entity);
-    label.textContent = fullLabel.length > 34 ? `${fullLabel.slice(0, 31)}…` : fullLabel;
-    group.appendChild(label);
-    const extra = svg("text", { x: 10, y: 59, class: "node-kind" });
-    extra.textContent = locationFor(entity);
-    group.appendChild(extra);
-    const tooltip = svg("title");
-    tooltip.textContent = `${entity.name || entity.type}${entity.source_text ? `\n${entity.source_text.trim()}` : ""}`;
-    group.appendChild(tooltip);
-    group.addEventListener("click", event => {
-      event.stopPropagation();
-      selectNode(entity, graph);
+    gEl.appendChild(svg("rect", { width: pos.width, height: pos.height, rx: 6 }));
+
+    const kindText = svg("text", { x: 10, y: 17, class: "node-kind" });
+    const badgeStr = n.badge || n.entityKind;
+    kindText.textContent = badgeStr.length > 38 ? `${badgeStr.slice(0, 35)}…` : badgeStr;
+    gEl.appendChild(kindText);
+
+    const primary = labelMode.value === "source" && n.sourceLabel ? n.sourceLabel : n.title;
+    const labelText = svg("text", { x: 10, y: 39, class: "node-label" });
+    labelText.textContent = primary.length > 34 ? `${primary.slice(0, 31)}…` : primary;
+    gEl.appendChild(labelText);
+
+    const subText = svg("text", { x: 10, y: 57, class: "node-sub" });
+    const subStr = n.subtitle || "";
+    subText.textContent = subStr.length > 38 ? `${subStr.slice(0, 35)}…` : subStr;
+    gEl.appendChild(subText);
+
+    const tip = svg("title");
+    tip.textContent = `${n.title}\n${n.badge || ""}\n${n.subtitle || ""}`;
+    gEl.appendChild(tip);
+
+    gEl.addEventListener("click", ev => {
+      ev.stopPropagation();
+      inspectGraphItem(n);
     });
-    group.addEventListener("keydown", event => {
-      if (event.key === "Enter" || event.key === " ") selectNode(entity, graph);
+    gEl.addEventListener("dblclick", ev => {
+      ev.stopPropagation();
+      activateDrillDown(n);
     });
-    viewport.appendChild(group);
-    nodeElements.set(String(entity.id), group);
-    nodePositions.set(String(entity.id), position);
+    viewport.appendChild(gEl);
+    app.nodeElements.set(n.id, gEl);
   }
 
-  activeGraph = graph;
-  activeKind = kind;
-  graphSelect.value = kind;
-  document.getElementById("empty").hidden = true;
-  edgeFilter.value = "all";
-  const functionName = bundle.function?.name;
-  document.getElementById("page-title").textContent =
-    `${functionName || "Project"} · ${kind}`;
-  setStatus(`${entities.length} nodes · ${edges.length} edges`);
-  fitGraph(layout.width || 1, layout.height || 1);
-}
+  /* 3. Draw routed edges using each edge's exact ELK coordinate container origin */
+  function drawContainerEdges(container, ox = 0, oy = 0) {
+    const cx = ox + (container.x || 0);
+    const cy = oy + (container.y || 0);
+    for (const le of container.edges || []) {
+      const edge = edgeById.get(le.id);
+      if (!edge) continue;
+      let ex = cx;
+      let ey = cy;
+      if (le.container) {
+        if (le.container === "imus_root") {
+          ex = 0;
+          ey = 0;
+        } else if (app.nodePositions.has(le.container)) {
+          const cpos = app.nodePositions.get(le.container);
+          ex = cpos.x;
+          ey = cpos.y;
+        }
+      }
+      const cat = edgeCategory(edge.kind);
+      for (const sec of le.sections || []) {
+        const pts = [sec.startPoint, ...(sectionBends(sec)), sec.endPoint];
+        const d = pts.map((p, idx) => `${idx ? "L" : "M"} ${ex + p.x} ${ey + p.y}`).join(" ");
+        const path = svg("path", {
+          d,
+          class: `edge ${cat}`,
+          "marker-end": `url(#arrow-${cat})`
+        });
+        path.addEventListener("click", ev => {
+          ev.stopPropagation();
+          inspectEdge(edge);
+        });
+        viewport.appendChild(path);
 
-async function loadBundle(data) {
-  if (!data || data.version !== "0.1" || !Array.isArray(data.files)) {
-    throw new Error("Unsupported analysis JSON; expected version 0.1.");
-  }
-  bundle = data;
-  if (!bundle.graphs) {
-    if (!Array.isArray(bundle.entities) || !Array.isArray(bundle.edges)) {
-      throw new Error("The JSON does not contain a graph.");
+        if (edge.label) {
+          const mid = pts[Math.floor(pts.length / 2)];
+          const lbl = svg("text", {
+            x: ex + mid.x + 4,
+            y: ey + mid.y - 4,
+            class: "edge-label",
+            "data-cat": cat
+          });
+          lbl.textContent = edge.label;
+          viewport.appendChild(lbl);
+        }
+      }
     }
-    bundle.graphs = { [bundle.graph_kind || "PDG"]: bundle };
+    for (const ch of container.children || []) drawContainerEdges(ch, cx, cy);
   }
-  const kinds = Object.keys(bundle.graphs).filter(kind =>
-    bundle.graphs[kind] && Array.isArray(bundle.graphs[kind].entities));
-  if (!kinds.length) throw new Error("The bundle contains no CFG, DFG, or PDG graphs.");
-  graphSelect.replaceChildren();
-  for (const kind of kinds) {
-    const option = document.createElement("option");
-    option.value = kind;
-    option.textContent = kind;
-    graphSelect.appendChild(option);
+  drawContainerEdges(layout);
+
+  setStatus(`${nodes.length} nodes${groups.length ? ` · ${groups.length} groups` : ""} · ${validEdges.length} edges`);
+  if (preserveTransform) {
+    app.transform = { ...preserveTransform };
+    setTransform();
+  } else {
+    fitGraph(layout.width || 1, layout.height || 1);
   }
-  renderSymbols();
-  await renderGraph(kinds.includes("PDG") ? "PDG" : kinds[0]);
 }
 
-function setEdgeFilter() {
-  const value = edgeFilter.value;
-  for (const path of viewport.querySelectorAll(".edge")) {
-    path.style.display = value === "all" || path.classList.contains(value) ? "" : "none";
+/* ============================================================================
+ * Inspector & Cross-Level Drill-Down Actions
+ * ============================================================================ */
+
+function addSection(parent, label, content) {
+  const sec = document.createElement("section");
+  sec.className = "section";
+  const h3 = document.createElement("h3");
+  h3.textContent = label;
+  sec.append(h3, content);
+  parent.appendChild(sec);
+}
+
+function addProps(parent, rows) {
+  const dl = document.createElement("dl");
+  for (const [k, v] of rows) {
+    if (v === undefined) continue;
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = k;
+    dd.textContent = v == null || v === "" ? "—" : String(v);
+    dl.append(dt, dd);
+  }
+  parent.appendChild(dl);
+}
+
+function makeActionButton(label, onClick, isPrimary = false) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `action-btn${isPrimary ? " primary" : ""}`;
+  btn.textContent = label;
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+function activateDrillDown(item) {
+  if (!item) return;
+  if (item.entityKind === "DIRECTORY") {
+    navigateTo({ level: "MODULE", scopeId: item.rawId });
+  } else if (item.entityKind === "FILE") {
+    navigateTo({ level: "FILE", scopeId: item.rawId });
+  } else if (item.entityKind === "SYMBOL") {
+    const sym = item.data;
+    if (sym.type === "FUNCTION_DEF" && (sym.available_graphs?.length || 0) > 0) {
+      navigateTo({ level: "FUNCTION", scopeId: sym.id });
+    } else if (sym.definition_id && app.project?._symById.has(Number(sym.definition_id))) {
+      const def = app.project._symById.get(Number(sym.definition_id));
+      if (def.type === "FUNCTION_DEF" && (def.available_graphs?.length || 0) > 0) {
+        navigateTo({ level: "FUNCTION", scopeId: def.id });
+      } else {
+        navigateTo({ level: "SYMBOL", scopeId: def.id });
+      }
+    } else {
+      navigateTo({ level: "SYMBOL", scopeId: sym.id });
+    }
+  } else if (item.entityKind === "GRAPH_NODE" && app.project) {
+    const calleeSym = resolveCalleeSymbolFromNode(item.data);
+    if (calleeSym) {
+      if (calleeSym.type === "FUNCTION_DEF" && (calleeSym.available_graphs?.length || 0) > 0) {
+        navigateTo({ level: "FUNCTION", scopeId: calleeSym.id });
+      } else {
+        navigateTo({ level: "SYMBOL", scopeId: calleeSym.id });
+      }
+    }
   }
 }
+
+function resolveCalleeSymbolFromNode(rawNode) {
+  if (!app.project || !rawNode) return null;
+  if (rawNode.variable_id) {
+    const sym = app.project._symById.get(Number(rawNode.variable_id));
+    if (sym && (sym.type === "FUNCTION_DEF" || sym.type === "FUNCTION_DECL")) return sym;
+  }
+  const op = rawNode.operation || "";
+  if (op === "CALL" || (rawNode.name && rawNode.name.startsWith("CALL "))) {
+    const calleeName = rawNode.name?.startsWith("CALL ") ? rawNode.name.slice(5).trim() : null;
+    if (calleeName) {
+      const callerId = Number(app.view.scopeId);
+      const edge = (app.project.symbol_edges || []).find(se =>
+        Number(se.source_id) === callerId &&
+        se.target_id != null &&
+        app.project._symById.get(Number(se.target_id))?.name === calleeName
+      );
+      if (edge) return app.project._symById.get(Number(edge.target_id)) || null;
+    }
+  }
+  return null;
+}
+
+function inspectEdge(edge) {
+  inspector.replaceChildren();
+  const h2 = document.createElement("h2");
+  h2.textContent = `${edge.kind} Edge`;
+  inspector.appendChild(h2);
+
+  const raw = edge.data || {};
+  addProps(inspector, [
+    ["Kind", edge.kind],
+    ["Certainty", edge.certainty || raw.certainty],
+    ["Weight", edge.weight],
+    ["Branch / Type", raw.edge_type || (raw.control_edge_type !== "NONE" ? raw.control_edge_type : null)],
+    ["Alias Kind", raw.alias_kind && raw.alias_kind !== "NONE" ? raw.alias_kind : null],
+    ["Operand Index", raw.has_operand_index ? raw.operand_index : null],
+    ["PHI Pred Block", raw.cfg_pred_block_id || null],
+    ["Back Edge", raw.is_back_edge != null ? raw.is_back_edge : undefined],
+    ["Location", raw.source_range ? formatLocation(raw.source_range) : undefined]
+  ]);
+
+  const g = app.renderedGraph;
+  if (g) {
+    const links = document.createElement("div");
+    links.className = "links";
+    for (const [lbl, id] of [["Source", edge.source_id], ["Target", edge.target_id]]) {
+      const endpoint = g.nodes.get(String(id));
+      if (!endpoint) continue;
+      const btn = document.createElement("button");
+      btn.textContent = `${lbl}: ${endpoint.title}`;
+      btn.addEventListener("click", () => inspectGraphItem(endpoint, true));
+      links.appendChild(btn);
+    }
+    addSection(inspector, "Endpoints", links);
+  }
+}
+
+function inspectGraphItem(item, focus = false) {
+  app.view.selectedNodeId = item.id;
+  for (const el of app.nodeElements.values()) el.classList.remove("selected");
+  app.nodeElements.get(String(item.id))?.classList.add("selected");
+  if (focus) centerOnNode(item.id);
+
+  inspector.replaceChildren();
+  const h2 = document.createElement("h2");
+  h2.textContent = item.title;
+  inspector.appendChild(h2);
+
+  const actions = document.createElement("div");
+  actions.className = "action-bar";
+
+  if (item.entityKind === "DIRECTORY") {
+    const d = item.data;
+    if (app.view.level !== "MODULE" || Number(app.view.scopeId) !== Number(d.id)) {
+      actions.appendChild(makeActionButton(`Explore Module: ${d.path}/ →`, () =>
+        navigateTo({ level: "MODULE", scopeId: d.id }), true));
+    }
+    inspector.appendChild(actions);
+    addProps(inspector, [
+      ["Directory", d.path],
+      ["Total Files", d.total_file_count],
+      ["Functions", d.function_count]
+    ]);
+  } else if (item.entityKind === "FILE") {
+    const f = item.data;
+    if (app.view.level !== "FILE" || Number(app.view.scopeId) !== Number(f.id)) {
+      actions.appendChild(makeActionButton(`Inspect File Dependencies & Symbols →`, () =>
+        navigateTo({ level: "FILE", scopeId: f.id }), true));
+    }
+    const dir = findDirForFile(f);
+    if (dir && (app.view.level !== "MODULE" || Number(app.view.scopeId) !== Number(dir.id))) {
+      actions.appendChild(makeActionButton(`Open Enclosing Module (${dir.path}/)`, () =>
+        navigateTo({ level: "MODULE", scopeId: dir.id })));
+    }
+    inspector.appendChild(actions);
+    addProps(inspector, [
+      ["File ID", f.id],
+      ["Relative Path", f.rel_path],
+      ["Role", f.role],
+      ["Parse Status", f.status],
+      ["Includes Scanned", f.includes_scanned ? "Yes" : "No (UNKNOWN)"],
+      ["Symbols", f.symbol_count],
+      ["Functions", f.function_count],
+      ["TU IDs", f.tu_ids?.length ? f.tu_ids.join(", ") : "None (Header)"]
+    ]);
+  } else if (item.entityKind === "SYMBOL") {
+    const s = item.data;
+    if (s.type === "FUNCTION_DEF" && (s.available_graphs?.length || 0) > 0) {
+      actions.appendChild(makeActionButton(
+        `Open Function Graphs (${s.available_graphs.join(" / ")}) →`,
+        () => navigateTo({ level: "FUNCTION", scopeId: s.id }),
+        true
+      ));
+    }
+    if (s.definition_id && Number(s.definition_id) !== Number(s.id) && app.project?._symById.has(Number(s.definition_id))) {
+      const def = app.project._symById.get(Number(s.definition_id));
+      actions.appendChild(makeActionButton(
+        `Jump to Definition: ${def.name} (${formatLocation(def.source_range)})`,
+        () => navigateTo({
+          level: def.type === "FUNCTION_DEF" && def.available_graphs?.length ? "FUNCTION" : "SYMBOL",
+          scopeId: def.id
+        }),
+        s.type === "FUNCTION_DECL"
+      ));
+    }
+    if (app.view.level !== "SYMBOL" || Number(app.view.scopeId) !== Number(s.id)) {
+      actions.appendChild(makeActionButton(`Focus Symbol Relationship Graph`, () =>
+        navigateTo({ level: "SYMBOL", scopeId: s.id })));
+    }
+    if (s.file_id && app.project) {
+      const f = fileById(s.file_id);
+      if (f) {
+        actions.appendChild(makeActionButton(`Open Defining File (${f.rel_path})`, () =>
+          navigateTo({ level: "FILE", scopeId: f.id })));
+      }
+    }
+    inspector.appendChild(actions);
+    addProps(inspector, [
+      ["Entity ID", s.id],
+      ["Kind", s.type],
+      ["Declared Type", s.type_repr],
+      ["Canonical Type", s.canon_type_repr && s.canon_type_repr !== s.type_repr ? s.canon_type_repr : undefined],
+      ["Linkage", s.linkage],
+      ["Storage Class", s.storage_class],
+      ["Provenance", s.provenance],
+      ["Resolution", s.resolution_status],
+      ["Location", formatLocation(s.source_range)]
+    ]);
+  } else if (item.entityKind === "GRAPH_NODE") {
+    const raw = item.data;
+    const bundleData = item.bundle;
+    const calleeSym = resolveCalleeSymbolFromNode(raw);
+    if (calleeSym) {
+      if (calleeSym.type === "FUNCTION_DEF" && (calleeSym.available_graphs?.length || 0) > 0) {
+        actions.appendChild(makeActionButton(
+          `Open Callee Graph: ${calleeSym.name}() →`,
+          () => navigateTo({ level: "FUNCTION", scopeId: calleeSym.id }),
+          true
+        ));
+      }
+      actions.appendChild(makeActionButton(
+        `Inspect Callee Symbol: ${calleeSym.name}`,
+        () => navigateTo({ level: "SYMBOL", scopeId: calleeSym.id })
+      ));
+    }
+    if (actions.childElementCount > 0) inspector.appendChild(actions);
+
+    const varSym = findSymbol(raw.variable_id, bundleData);
+    const memLoc = bundleData?.memory_locations?.find(m => Number(m.id) === Number(raw.memory_location_id));
+    addProps(inspector, [
+      ["Node ID", raw.id],
+      ["Kind", raw.type],
+      ["Operation", raw.operation || raw.pdg_kind || raw.block_kind],
+      ["C Type", raw.type_repr],
+      ["Location", formatLocation(raw.source_range)],
+      ["CFG Block", raw.block_id || null],
+      ["Reachable", raw.reachable != null ? raw.reachable : undefined],
+      ["Variable", varSym ? `${varSym.name}${varSym.type_repr ? ` (${varSym.type_repr})` : ""}` : (raw.variable_id || null)],
+      ["Memory Loc", memLoc ? `#${memLoc.id}: ${memLoc.label}` : (raw.memory_location_id || null)]
+    ]);
+
+    if (raw.source_text) {
+      const pre = document.createElement("pre");
+      pre.textContent = raw.source_text.trim();
+      addSection(inspector, "Source Code", pre);
+    }
+  } else {
+    addProps(inspector, [
+      ["Category", item.badge],
+      ["Target", item.sourceLabel]
+    ]);
+  }
+
+  /* Connected edges in current rendered graph */
+  const g = app.renderedGraph;
+  if (g) {
+    const incoming = g.rawEdges.filter(e => String(e.target_id) === String(item.id));
+    const outgoing = g.rawEdges.filter(e => String(e.source_id) === String(item.id));
+    for (const [heading, list, key] of [
+      ["Incoming Edges", incoming, "source_id"],
+      ["Outgoing Edges", outgoing, "target_id"]
+    ]) {
+      const box = document.createElement("div");
+      box.className = "links";
+      if (!list.length) {
+        const span = document.createElement("span");
+        span.className = "muted";
+        span.textContent = "None";
+        box.appendChild(span);
+      } else {
+        for (const e of list) {
+          const other = g.nodes.get(String(e[key]));
+          if (!other) continue;
+          const btn = document.createElement("button");
+          btn.textContent = `${e.label || e.kind}: ${other.title}`;
+          btn.addEventListener("click", () => inspectGraphItem(other, true));
+          box.appendChild(btn);
+        }
+      }
+      addSection(inspector, `${heading} (${list.length})`, box);
+    }
+  }
+}
+
+/* ============================================================================
+ * Left Sidebar Navigator & Breadcrumbs
+ * ============================================================================ */
+
+function renderCapabilityBadges() {
+  capabilityBadges.replaceChildren();
+  const st = app.project?.analysis_state;
+  if (!st) return;
+  const items = [
+    [st.provenance, true],
+    [`Level ${st.analysis_level}`, true],
+    [st.includes_extracted ? "#include: ON" : "#include: UNKNOWN", st.includes_extracted],
+    [st.symbols_reconciled ? "Reconcile: ON" : "Reconcile: OFF", st.symbols_reconciled],
+    [st.calls_resolved ? "Calls: ON" : "Calls: OFF", st.calls_resolved]
+  ];
+  for (const [label, ok] of items) {
+    const span = document.createElement("span");
+    span.className = `cap-badge ${ok ? "ok" : "warn"}`;
+    span.textContent = label;
+    capabilityBadges.appendChild(span);
+  }
+}
+
+function renderBreadcrumbs() {
+  breadcrumbsEl.replaceChildren();
+  backButton.disabled = app.history.length === 0;
+
+  if (app.view.level === "LEGACY") {
+    const fnName = app.standaloneBundle?.function?.name || "Standalone Graph";
+    const span = document.createElement("span");
+    span.className = "crumb active";
+    span.textContent = `${fnName} · ${app.view.graphKind}`;
+    breadcrumbsEl.appendChild(span);
+    return;
+  }
+  if (!app.project) return;
+
+  const trail = [{ label: "Repository", level: "REPOSITORY", scopeId: null }];
+
+  if (app.view.level === "MODULE") {
+    const dir = app.project._dirById.get(Number(app.view.scopeId));
+    if (dir && dir.path !== ".") {
+      trail.push({ label: `Module: ${dir.path}/`, level: "MODULE", scopeId: dir.id });
+    }
+  } else if (app.view.level === "FILE") {
+    const file = fileById(app.view.scopeId);
+    const dir = findDirForFile(file);
+    if (dir && dir.path !== ".") {
+      trail.push({ label: `${dir.path}/`, level: "MODULE", scopeId: dir.id });
+    }
+    if (file) {
+      trail.push({ label: file.rel_path.split("/").pop(), level: "FILE", scopeId: file.id });
+    }
+  } else if (app.view.level === "SYMBOL" || app.view.level === "FUNCTION") {
+    const sym = findSymbol(app.view.scopeId);
+    const file = sym ? fileById(sym.file_id) : null;
+    const dir = findDirForFile(file);
+    if (dir && dir.path !== ".") {
+      trail.push({ label: `${dir.path}/`, level: "MODULE", scopeId: dir.id });
+    }
+    if (file) {
+      trail.push({ label: file.rel_path.split("/").pop(), level: "FILE", scopeId: file.id });
+    }
+    if (sym) {
+      trail.push({ label: `Symbol: ${sym.name}`, level: "SYMBOL", scopeId: sym.id });
+      if (app.view.level === "FUNCTION") {
+        trail.push({ label: `${sym.name}() · ${app.view.graphKind}`, level: "FUNCTION", scopeId: sym.id });
+      }
+    }
+  }
+
+  trail.forEach((item, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.className = "crumb-sep";
+      sep.textContent = "▸";
+      breadcrumbsEl.appendChild(sep);
+    }
+    const isLast = idx === trail.length - 1;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `crumb${isLast ? " active" : ""}`;
+    btn.textContent = item.label;
+    if (!isLast) {
+      btn.addEventListener("click", () => navigateTo({ level: item.level, scopeId: item.scopeId }));
+    }
+    breadcrumbsEl.appendChild(btn);
+  });
+}
+
+function renderNavigator() {
+  navList.replaceChildren();
+  const q = navSearch.value.trim().toLowerCase();
+
+  if (app.navTab === "files") {
+    symbolScopeBar.hidden = true;
+    if (!app.project) {
+      const files = getActiveFiles();
+      if (!files.length) {
+        navList.innerHTML = `<p class="muted" style="padding:8px 12px">Load a project index to browse modules &amp; files.</p>`;
+        return;
+      }
+      for (const f of files) {
+        if (q && !f.path.toLowerCase().includes(q)) continue;
+        const row = document.createElement("div");
+        row.className = "tree-row";
+        row.innerHTML = `<span class="tree-main">${f.path}</span><span class="badge">#${f.id}</span>`;
+        navList.appendChild(row);
+      }
+      return;
+    }
+
+    /* Repository root shortcut */
+    const rootRow = document.createElement("button");
+    rootRow.type = "button";
+    rootRow.className = `tree-row${app.view.level === "REPOSITORY" ? " selected" : ""}`;
+    rootRow.innerHTML = `<span class="tree-main">Repository Overview<span class="tree-sub">${app.project.files.length} files</span></span><span class="badge dir">REPO</span>`;
+    rootRow.addEventListener("click", () => navigateTo({ level: "REPOSITORY", scopeId: null }));
+    navList.appendChild(rootRow);
+
+    for (const d of app.project.directories || []) {
+      if (d.path === ".") continue;
+      if (q && !d.path.toLowerCase().includes(q)) continue;
+      const selected = app.view.level === "MODULE" && Number(app.view.scopeId) === Number(d.id);
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = `tree-row${selected ? " selected" : ""}`;
+      row.innerHTML = `<span class="tree-main">${d.path}/<span class="tree-sub">${d.total_file_count} files · ${d.function_count} fns</span></span><span class="badge dir">MOD</span>`;
+      row.addEventListener("click", () => navigateTo({ level: "MODULE", scopeId: d.id }));
+      navList.appendChild(row);
+    }
+
+    for (const f of app.project.files || []) {
+      if (q && !f.rel_path.toLowerCase().includes(q)) continue;
+      const selected = app.view.level === "FILE" && Number(app.view.scopeId) === Number(f.id);
+      const badgeCls = f.status === "FAILED" ? "err" : (f.role === "HEADER" ? "hdr" : "src");
+      const badgeTxt = f.status === "FAILED" ? "FAIL" : (f.role === "HEADER" ? ".h" : ".c");
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = `tree-row${selected ? " selected" : ""}`;
+      row.innerHTML = `<span class="tree-main">${f.rel_path.split("/").pop()}<span class="tree-sub">${f.rel_path}</span></span><span class="badge ${badgeCls}">${badgeTxt}</span>`;
+      row.addEventListener("click", () => navigateTo({ level: "FILE", scopeId: f.id }));
+      navList.appendChild(row);
+    }
+    return;
+  }
+
+  /* Symbols Tab */
+  symbolScopeBar.hidden = !app.project;
+  let symbols = [];
+  if (app.project) {
+    const allRepo = allSymbolsToggle.checked || app.view.level === "REPOSITORY";
+    if (!allRepo && app.view.level === "FUNCTION" && app.functionCache.has(String(app.view.scopeId))) {
+      symbols = app.functionCache.get(String(app.view.scopeId)).symbols || [];
+    } else if (!allRepo && app.view.level === "FILE") {
+      symbols = (app.project.symbols || []).filter(s => Number(s.file_id) === Number(app.view.scopeId));
+    } else if (!allRepo && app.view.level === "MODULE") {
+      const dir = app.project._dirById.get(Number(app.view.scopeId));
+      symbols = (app.project.symbols || []).filter(s => {
+        const f = fileById(s.file_id);
+        return f && dir && isPathUnderDir(f.dir_path, dir.path);
+      });
+    } else {
+      symbols = app.project.symbols || [];
+    }
+  } else if (app.standaloneBundle) {
+    symbols = app.standaloneBundle.symbols || [];
+  }
+
+  const filtered = symbols.filter(s =>
+    `${s.name || ""} ${s.type || ""} ${s.type_repr || ""}`.toLowerCase().includes(q)
+  );
+
+  if (!filtered.length) {
+    navList.innerHTML = `<p class="muted" style="padding:8px 12px">No matching symbols in scope.</p>`;
+    return;
+  }
+
+  for (const s of filtered) {
+    const file = fileById(s.file_id || s.source_range?.file_id);
+    const isFnDef = s.type === "FUNCTION_DEF";
+    const selected = (app.view.level === "SYMBOL" || app.view.level === "FUNCTION") &&
+                     Number(app.view.scopeId) === Number(s.id);
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `tree-row${selected ? " selected" : ""}`;
+    row.innerHTML = `<span class="tree-main">${s.name || `<anon #${s.id}>`}<span class="tree-sub">${s.type_repr || (file ? file.rel_path : s.type)}</span></span><span class="badge${isFnDef ? " fn" : ""}">${s.type.replace("_DEF", "").replace("_DECL", " DECL")}</span>`;
+    row.addEventListener("click", () => {
+      if (app.project) {
+        if (isFnDef && (s.available_graphs?.length || 0) > 0) {
+          navigateTo({ level: "FUNCTION", scopeId: s.id });
+        } else {
+          navigateTo({ level: "SYMBOL", scopeId: s.id });
+        }
+      } else {
+        inspectLegacySymbol(s);
+      }
+    });
+    navList.appendChild(row);
+  }
+}
+
+function inspectLegacySymbol(symbol) {
+  inspector.replaceChildren();
+  const h2 = document.createElement("h2");
+  h2.textContent = symbol.name || `Symbol #${symbol.id}`;
+  inspector.appendChild(h2);
+  addProps(inspector, [
+    ["Symbol ID", symbol.id],
+    ["Kind", symbol.type],
+    ["Type", symbol.type_repr || symbol.type_id],
+    ["Linkage", symbol.linkage],
+    ["Storage", symbol.storage_class],
+    ["Definition", symbol.definition_id || null],
+    ["Location", formatLocation(symbol.source_range)]
+  ]);
+  const g = app.renderedGraph;
+  if (!g) return;
+  const matches = g.rawNodes.filter(n =>
+    String(n.data?.variable_id) === String(symbol.id) ||
+    String(n.data?.ir_entity_id) === String(symbol.id)
+  );
+  if (matches.length) {
+    const links = document.createElement("div");
+    links.className = "links";
+    for (const n of matches) {
+      const btn = document.createElement("button");
+      btn.textContent = `${n.title} (#${n.rawId})`;
+      btn.addEventListener("click", () => inspectGraphItem(n, true));
+      links.appendChild(btn);
+    }
+    addSection(inspector, "Related Graph Nodes", links);
+  }
+}
+
+/* ============================================================================
+ * Lazy Function Bundle Loader & Navigation Controller
+ * ============================================================================ */
+
+async function loadFunctionBundleFor(fnSym) {
+  const key = String(fnSym.id);
+  if (app.functionCache.has(key)) return app.functionCache.get(key);
+  if (!fnSym.bundle_path) {
+    throw new Error(`No function graph bundle was exported for '${fnSym.name}'.`);
+  }
+
+  /* 1. Check Open Folder local File map */
+  const localFile = app.localBundleFiles.get(fnSym.bundle_path);
+  if (localFile) {
+    const parsed = JSON.parse(await localFile.text());
+    app.functionCache.set(key, parsed);
+    return parsed;
+  }
+
+  /* 2. Fetch relative to projectBaseUrl over HTTP */
+  if (app.projectBaseUrl) {
+    const url = new URL(fnSym.bundle_path, app.projectBaseUrl).toString();
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`Could not fetch ${fnSym.bundle_path} (HTTP ${resp.status}).`);
+    }
+    const parsed = await resp.json();
+    app.functionCache.set(key, parsed);
+    return parsed;
+  }
+
+  throw new Error(
+    `Function bundle '${fnSym.bundle_path}' is not loaded. Use "Open Folder" to select the export directory, or serve over HTTP with ?project=...`
+  );
+}
+
+function populateGraphDropdown(kinds, activeKind) {
+  graphSelect.replaceChildren();
+  for (const k of kinds) {
+    const opt = document.createElement("option");
+    opt.value = k;
+    opt.textContent = GRAPH_LABELS[k] || k;
+    graphSelect.appendChild(opt);
+  }
+  graphSelect.disabled = kinds.length === 0;
+  if (kinds.includes(activeKind)) graphSelect.value = activeKind;
+}
+
+async function navigateTo(target, pushHistory = true, savedSnapshot = null) {
+  try {
+    if (pushHistory && app.view.level !== "NONE") {
+      app.history.push({
+        view: { ...app.view },
+        edgeFilter: edgeFilter.value,
+        labelMode: labelMode.value,
+        transform: { ...app.transform }
+      });
+    }
+
+    const level = target.level;
+    const scopeId = target.scopeId ?? null;
+    let fnBundle = null;
+
+    if (level === "FUNCTION") {
+      const fnSym = findSymbol(scopeId);
+      if (!fnSym) throw new Error(`Function symbol #${scopeId} not found.`);
+      fnBundle = await loadFunctionBundleFor(fnSym);
+    } else if (level === "LEGACY") {
+      fnBundle = app.standaloneBundle;
+    }
+
+    const kinds = availableGraphsForView(level, scopeId, fnBundle);
+    if (!kinds.length) {
+      throw new Error(`No graph views are available at ${level} scope for the current analysis level.`);
+    }
+
+    let chosenKind = target.graphKind;
+    if (!chosenKind || !kinds.includes(chosenKind)) {
+      if (level === "FUNCTION" || level === "LEGACY") {
+        chosenKind = kinds.includes(app.preferredFnGraph)
+          ? app.preferredFnGraph
+          : (kinds.includes("PDG") ? "PDG" : kinds[0]);
+      } else {
+        chosenKind = kinds[0];
+      }
+    }
+    if (level === "FUNCTION") app.preferredFnGraph = chosenKind;
+
+    app.view = {
+      level,
+      scopeId,
+      graphKind: chosenKind,
+      selectedNodeId: savedSnapshot?.view?.selectedNodeId || null
+    };
+
+    populateGraphDropdown(kinds, chosenKind);
+    levelPill.textContent = level;
+
+    let model;
+    let titleText = "IMUS Explorer";
+
+    if (level === "REPOSITORY") {
+      titleText = `Repository · ${GRAPH_LABELS[chosenKind]}`;
+      if (chosenKind === "REPO_MODULES") model = buildRepoModulesGraph();
+      else if (chosenKind === "REPO_INCLUDES") model = buildRepoFileGraph("INCLUDE");
+      else if (chosenKind === "REPO_SEMANTIC") model = buildRepoFileGraph("SEMANTIC");
+      else model = buildCallGraph(() => true);
+    } else if (level === "MODULE") {
+      const dir = app.project._dirById.get(Number(scopeId));
+      titleText = `Module ${dir?.path || ""}/ · ${GRAPH_LABELS[chosenKind]}`;
+      if (chosenKind === "MODULE_INTERNAL") model = buildModuleInternalGraph(scopeId);
+      else {
+        model = buildCallGraph(sym => {
+          const f = fileById(sym.file_id);
+          return f && dir && isPathUnderDir(f.dir_path, dir.path);
+        });
+      }
+    } else if (level === "FILE") {
+      const file = fileById(scopeId);
+      titleText = `${file?.rel_path || "File"} · ${GRAPH_LABELS[chosenKind]}`;
+      if (chosenKind === "FILE_DEPS") model = buildFileDepsGraph(scopeId);
+      else {
+        const symsInFile = (app.project.symbols || [])
+          .filter(s => Number(s.file_id) === Number(scopeId) && s.parent_id == null)
+          .map(s => s.id);
+        model = buildSymbolNeighborhoodGraph(symsInFile, file);
+      }
+    } else if (level === "SYMBOL") {
+      const sym = findSymbol(scopeId);
+      titleText = `${sym?.name || "Symbol"} · ${GRAPH_LABELS[chosenKind]}`;
+      if (chosenKind === "SYMBOL_CALLS") {
+        model = buildCallGraph(s => Number(s.id) === Number(scopeId));
+      } else {
+        model = buildSymbolNeighborhoodGraph([scopeId]);
+      }
+    } else if (level === "FUNCTION") {
+      const sym = findSymbol(scopeId);
+      titleText = `${sym?.name || "Function"}() · ${chosenKind}`;
+      model = buildFunctionOrLegacyGraph(fnBundle, chosenKind);
+    } else {
+      const fnName = fnBundle?.function?.name || "Graph";
+      titleText = `${fnName} · ${chosenKind}`;
+      model = buildFunctionOrLegacyGraph(fnBundle, chosenKind);
+    }
+
+    pageTitle.textContent = titleText;
+    if (savedSnapshot?.labelMode) labelMode.value = savedSnapshot.labelMode;
+    await renderGraphModel(model, savedSnapshot?.transform || null);
+
+    if (savedSnapshot?.edgeFilter) {
+      edgeFilter.value = savedSnapshot.edgeFilter;
+      applyEdgeFilter();
+    }
+    if (app.view.selectedNodeId && app.renderedGraph?.nodes.has(String(app.view.selectedNodeId))) {
+      inspectGraphItem(app.renderedGraph.nodes.get(String(app.view.selectedNodeId)), false);
+    }
+
+    renderBreadcrumbs();
+    renderNavigator();
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+/* ============================================================================
+ * Payload Ingestion (Project Index, Folder Drop, Legacy Bundle / Single Graph)
+ * ============================================================================ */
+
+async function loadJsonPayload(data, sourceUrl = null) {
+  if (!data || (data.version !== "0.1" && data.version !== "0.2") || !Array.isArray(data.files)) {
+    throw new Error("Unsupported analysis JSON; expected version 0.1 or 0.2.");
+  }
+
+  app.history = [];
+  app.functionCache.clear();
+
+  if (data.graph_kind === "PROJECT_INDEX") {
+    app.project = data;
+    app.standaloneBundle = null;
+    app.projectBaseUrl = sourceUrl ? new URL(".", new URL(sourceUrl, window.location.href)).toString() : null;
+    indexProject(app.project);
+    renderCapabilityBadges();
+    await navigateTo({ level: "REPOSITORY", scopeId: null }, false);
+    return;
+  }
+
+  /* Standalone single-function BUNDLE or legacy single-graph JSON */
+  app.project = null;
+  app.projectBaseUrl = null;
+  capabilityBadges.replaceChildren();
+
+  if (!data.graphs) {
+    if (!Array.isArray(data.entities) || !Array.isArray(data.edges)) {
+      throw new Error("The JSON does not contain a valid graph.");
+    }
+    const inferredKind = data.graph_kind ||
+      (data.entities.some(e => e.type === "TRANSLATION_UNIT" || e.type === "STRUCT_DEF") ? "IR" : "PDG");
+    data.graphs = { [inferredKind]: data };
+  }
+  app.standaloneBundle = data;
+  await navigateTo({ level: "LEGACY", scopeId: data.function?.id || null }, false);
+}
+
+/* ============================================================================
+ * Event Listeners
+ * ============================================================================ */
 
 fileInput.addEventListener("change", async () => {
   const file = fileInput.files?.[0];
   if (!file) return;
   try {
-    await loadBundle(JSON.parse(await file.text()));
-  } catch (error) {
-    setStatus(error.message, true);
+    app.localBundleFiles.clear();
+    await loadJsonPayload(JSON.parse(await file.text()), null);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+});
+
+folderInput.addEventListener("change", async () => {
+  const files = [...(folderInput.files || [])];
+  if (!files.length) return;
+  try {
+    app.localBundleFiles.clear();
+    let indexFile = null;
+    for (const f of files) {
+      const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
+      if (rel.endsWith("/project.analysis.json") || rel === "project.analysis.json") {
+        indexFile = f;
+      } else {
+        const idx = rel.indexOf("functions/");
+        if (idx >= 0) {
+          app.localBundleFiles.set(rel.slice(idx), f);
+        }
+      }
+    }
+    if (!indexFile) {
+      throw new Error("Selected folder does not contain project.analysis.json.");
+    }
+    await loadJsonPayload(JSON.parse(await indexFile.text()), null);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+});
+
+backButton.addEventListener("click", () => {
+  const prev = app.history.pop();
+  if (prev) navigateTo(prev.view, false, prev);
+});
+
+window.addEventListener("keydown", ev => {
+  if (ev.altKey && ev.key === "ArrowLeft" && app.history.length > 0) {
+    ev.preventDefault();
+    const prev = app.history.pop();
+    if (prev) navigateTo(prev.view, false, prev);
   }
 });
 
 graphSelect.addEventListener("change", () => {
-  renderGraph(graphSelect.value).catch(error => setStatus(error.message, true));
+  navigateTo({ level: app.view.level, scopeId: app.view.scopeId, graphKind: graphSelect.value }, false);
 });
-edgeFilter.addEventListener("change", setEdgeFilter);
+
+edgeFilter.addEventListener("change", applyEdgeFilter);
+
 labelMode.addEventListener("change", () => {
-  if (activeKind) renderGraph(activeKind).catch(error => setStatus(error.message, true));
+  if (app.view.level !== "NONE") {
+    navigateTo({ level: app.view.level, scopeId: app.view.scopeId, graphKind: app.view.graphKind }, false);
+  }
 });
-symbolSearch.addEventListener("input", renderSymbols);
+
+tabFiles.addEventListener("click", () => {
+  app.navTab = "files";
+  tabFiles.classList.add("active");
+  tabSymbols.classList.remove("active");
+  renderNavigator();
+});
+
+tabSymbols.addEventListener("click", () => {
+  app.navTab = "symbols";
+  tabSymbols.classList.add("active");
+  tabFiles.classList.remove("active");
+  renderNavigator();
+});
+
+navSearch.addEventListener("input", renderNavigator);
+allSymbolsToggle.addEventListener("change", renderNavigator);
 
 document.getElementById("fit-button").addEventListener("click", () => {
-  const bounds = viewport.getBBox();
-  fitGraph(bounds.width, bounds.height);
+  const b = viewport.getBBox();
+  fitGraph(b.width || 1, b.height || 1);
 });
+
 document.getElementById("reset-button").addEventListener("click", () => {
-  transform = { x: 0, y: 0, scale: 1 };
+  app.transform = { x: 0, y: 0, scale: 1 };
   setTransform();
 });
 
-canvas.addEventListener("wheel", event => {
-  event.preventDefault();
-  const factor = event.deltaY < 0 ? 1.1 : 0.9;
-  transform.scale = Math.min(4, Math.max(0.03, transform.scale * factor));
+canvas.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const factor = ev.deltaY < 0 ? 1.1 : 0.9;
+  app.transform.scale = Math.min(4, Math.max(0.03, app.transform.scale * factor));
   setTransform();
 }, { passive: false });
-canvas.addEventListener("pointerdown", event => {
-  if (event.target.closest(".node, .edge")) return;
-  panStart = { x: event.clientX, y: event.clientY, tx: transform.x, ty: transform.y };
+
+canvas.addEventListener("pointerdown", ev => {
+  if (ev.target.closest(".node, .edge, .group-node, #graph-legend")) return;
+  app.panStart = { x: ev.clientX, y: ev.clientY, tx: app.transform.x, ty: app.transform.y };
   canvas.classList.add("dragging");
-  canvas.setPointerCapture(event.pointerId);
-});
-canvas.addEventListener("pointermove", event => {
-  if (!panStart) return;
-  transform.x = panStart.tx + event.clientX - panStart.x;
-  transform.y = panStart.ty + event.clientY - panStart.y;
-  setTransform();
-});
-canvas.addEventListener("pointerup", () => {
-  panStart = null;
-  canvas.classList.remove("dragging");
-});
-window.addEventListener("resize", () => {
-  if (!activeGraph) return;
-  const bounds = viewport.getBBox();
-  fitGraph(bounds.width, bounds.height);
+  canvas.setPointerCapture(ev.pointerId);
 });
 
-if (typeof ELK === "undefined") setStatus("ELK.js did not load; check network access.", true);
-const graphUrl = new URLSearchParams(window.location.search).get("graph");
-if (graphUrl) {
-  fetch(graphUrl)
-    .then(response => {
-      if (!response.ok) throw new Error(`Could not load graph: HTTP ${response.status}`);
-      return response.json();
+const legendEl = document.getElementById("graph-legend");
+const legendToggle = document.getElementById("legend-toggle");
+const legendChevron = document.getElementById("legend-chevron");
+if (legendToggle && legendEl) {
+  legendToggle.addEventListener("click", () => {
+    const collapsed = legendEl.classList.toggle("collapsed");
+    legendToggle.setAttribute("aria-expanded", String(!collapsed));
+    if (legendChevron) legendChevron.textContent = collapsed ? "▴" : "▾";
+  });
+}
+
+canvas.addEventListener("pointermove", ev => {
+  if (!app.panStart) return;
+  app.transform.x = app.panStart.tx + ev.clientX - app.panStart.x;
+  app.transform.y = app.panStart.ty + ev.clientY - app.panStart.y;
+  setTransform();
+});
+
+canvas.addEventListener("pointerup", () => {
+  app.panStart = null;
+  canvas.classList.remove("dragging");
+});
+
+window.addEventListener("resize", () => {
+  if (!app.renderedGraph?.rawNodes?.length) return;
+  const b = viewport.getBBox();
+  fitGraph(b.width || 1, b.height || 1);
+});
+
+/* Initial URL Boot (?project=... or ?graph=...) */
+if (typeof ELK === "undefined") {
+  setStatus("ELK.js did not load; check internet access.", true);
+}
+const params = new URLSearchParams(window.location.search);
+const bootUrl = params.get("project") || params.get("graph");
+if (bootUrl) {
+  fetch(bootUrl)
+    .then(resp => {
+      if (!resp.ok) throw new Error(`Could not load ${bootUrl}: HTTP ${resp.status}`);
+      return resp.json();
     })
-    .then(loadBundle)
-    .catch(error => setStatus(error.message, true));
+    .then(json => loadJsonPayload(json, bootUrl))
+    .catch(err => setStatus(err.message, true));
 }

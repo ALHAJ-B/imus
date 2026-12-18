@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <clang-c/Index.h>
 
 /*
@@ -17,9 +18,68 @@ typedef struct {
     FileID file_id;
     EntityID current_parent_id;
     const char* target_file_path;
+    const char* source_buf;
+    size_t source_len;
     IRChildRole pending_role;
     bool emit_stmt_expr;
 } ClangVisitorCtx;
+
+static char* clang_read_file_bytes(const char* file_path, size_t* out_len) {
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (file_path == NULL) {
+        return NULL;
+    }
+    FILE* fp = fopen(file_path, "rb");
+    if (fp == NULL) {
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (buf == NULL) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, fp);
+    buf[n] = '\0';
+    fclose(fp);
+    if (out_len != NULL) {
+        *out_len = n;
+    }
+    return buf;
+}
+
+static IRIncludeKind clang_detect_include_kind(
+    const char* source_buf,
+    size_t source_len,
+    SourceRange range
+) {
+    if (source_buf == NULL || range.start_byte >= source_len) {
+        return IR_INCLUDE_KIND_UNKNOWN;
+    }
+    size_t end = range.end_byte <= source_len ? (size_t)range.end_byte : source_len;
+    for (size_t i = (size_t)range.start_byte; i < end; i++) {
+        if (source_buf[i] == '<') {
+            return IR_INCLUDE_KIND_SYSTEM;
+        }
+        if (source_buf[i] == '"') {
+            return IR_INCLUDE_KIND_LOCAL;
+        }
+        if (source_buf[i] == '\n') {
+            break;
+        }
+    }
+    return IR_INCLUDE_KIND_UNKNOWN;
+}
 
 /*
  * Convert a CXSourceLocation to our canonical SourceRange.
@@ -803,6 +863,8 @@ static enum CXChildVisitResult clang_ast_visitor(
             .file_id = ctx->file_id,
             .current_parent_id = ctx->current_parent_id,
             .target_file_path = ctx->target_file_path,
+            .source_buf = ctx->source_buf,
+            .source_len = ctx->source_len,
             .pending_role = IR_ROLE_NONE,
             .emit_stmt_expr = true
         };
@@ -823,10 +885,48 @@ static enum CXChildVisitResult clang_ast_visitor(
 
     switch (kind) {
         /*
+         * Syntactic #include directives (stored in FileIncludeTable without adding AST entities)
+         */
+        case CXCursor_InclusionDirective: {
+            if (ctx->file_id != IR_INVALID_FILE_ID && name != NULL && name[0] != '\0') {
+                IRIncludeKind ikind = clang_detect_include_kind(
+                    ctx->source_buf,
+                    ctx->source_len,
+                    range
+                );
+                if (ikind == IR_INCLUDE_KIND_UNKNOWN) {
+                    ikind = IR_INCLUDE_KIND_LOCAL;
+                }
+                CXFile inc_file = clang_getIncludedFile(cursor);
+                CXString inc_path_cx = {0};
+                const char* resolved_path = NULL;
+                if (inc_file != NULL) {
+                    inc_path_cx = clang_getFileName(inc_file);
+                    resolved_path = clang_getCString(inc_path_cx);
+                }
+                file_include_table_add(
+                    ir_get_include_table(ctx->ir),
+                    ctx->file_id,
+                    ikind,
+                    name,
+                    resolved_path,
+                    IR_INVALID_FILE_ID,
+                    IR_INCLUDE_RES_UNRESOLVED,
+                    range
+                );
+                if (inc_file != NULL) {
+                    clang_disposeString(inc_path_cx);
+                }
+            }
+            clang_disposeString(name_cx);
+            return CXChildVisit_Continue;
+        }
+
+        /*
          * Functions: distinguish definition (with body) from declaration (prototype)
          */
         case CXCursor_FunctionDecl: {
-            int is_def = clang_isCursorDefinition(cursor);
+            unsigned is_def = clang_isCursorDefinition(cursor);
             IRType fn_type = is_def ? IR_TYPE_FUNCTION_DEF : IR_TYPE_FUNCTION_DECL;
 
             new_entity_id = ir_add_entity(
@@ -1670,6 +1770,8 @@ static enum CXChildVisitResult clang_ast_visitor(
             .file_id = ctx->file_id,
             .current_parent_id = new_entity_id,
             .target_file_path = ctx->target_file_path,
+            .source_buf = ctx->source_buf,
+            .source_len = ctx->source_len,
             .pending_role = IR_ROLE_NONE,
             .emit_stmt_expr = child_emit_stmt_expr
         };
@@ -1700,6 +1802,30 @@ static enum CXChildVisitResult clang_ast_visitor(
  * ============================================================================
  */
 
+static bool clang_args_contain_flag(
+    const char* const* clang_args,
+    int num_args,
+    const char* flag
+) {
+    if (clang_args == NULL || num_args <= 0 || flag == NULL) {
+        return false;
+    }
+    size_t flag_len = strlen(flag);
+    for (int i = 0; i < num_args; i++) {
+        if (clang_args[i] == NULL) {
+            continue;
+        }
+        if (strcmp(clang_args[i], flag) == 0) {
+            return true;
+        }
+        if (strncmp(clang_args[i], flag, flag_len) == 0 &&
+            clang_args[i][flag_len] == '=') {
+            return true;
+        }
+    }
+    return false;
+}
+
 int parse_c_clang(
     IR* ir,
     FileID file_id,
@@ -1707,13 +1833,64 @@ int parse_c_clang(
     const char* const* clang_args,
     int num_args
 ) {
-    if (ir == NULL || file_path == NULL) {
+    if (ir == NULL || file_path == NULL || num_args < 0 ||
+        (num_args > 0 && clang_args == NULL)) {
         return -1;
+    }
+
+    /*
+     * libclang resolves builtin compiler headers (stdbool.h, stddef.h, stdarg.h, etc.)
+     * relative to the current executable path rather than libclang's install prefix,
+     * and on macOS does not automatically query xcrun for the SDK sysroot.
+     * Inject compile-time defaults when the caller has not explicitly supplied them.
+     */
+    const char** effective_args = NULL;
+    int effective_num_args = num_args;
+    const char* default_resource_dir = NULL;
+    const char* default_sysroot = NULL;
+
+#ifdef IMUS_CLANG_RESOURCE_DIR
+    if (IMUS_CLANG_RESOURCE_DIR[0] != '\0' &&
+        !clang_args_contain_flag(clang_args, num_args, "-resource-dir") &&
+        access(IMUS_CLANG_RESOURCE_DIR, R_OK) == 0) {
+        default_resource_dir = IMUS_CLANG_RESOURCE_DIR;
+    }
+#endif
+#ifdef IMUS_CLANG_SYSROOT
+    if (IMUS_CLANG_SYSROOT[0] != '\0' &&
+        !clang_args_contain_flag(clang_args, num_args, "-isysroot") &&
+        !clang_args_contain_flag(clang_args, num_args, "--sysroot") &&
+        access(IMUS_CLANG_SYSROOT, R_OK) == 0) {
+        default_sysroot = IMUS_CLANG_SYSROOT;
+    }
+#endif
+
+    int extra_args = (default_resource_dir != NULL ? 2 : 0) +
+                     (default_sysroot != NULL ? 2 : 0);
+    if (extra_args > 0) {
+        effective_args = (const char**)malloc((size_t)(num_args + extra_args) * sizeof(*effective_args));
+        if (effective_args == NULL) {
+            return -1;
+        }
+        int idx = 0;
+        if (default_resource_dir != NULL) {
+            effective_args[idx++] = "-resource-dir";
+            effective_args[idx++] = default_resource_dir;
+        }
+        if (default_sysroot != NULL) {
+            effective_args[idx++] = "-isysroot";
+            effective_args[idx++] = default_sysroot;
+        }
+        for (int i = 0; i < num_args; i++) {
+            effective_args[idx++] = clang_args[i];
+        }
+        effective_num_args = idx;
     }
 
     /* 1. Create Clang Index */
     CXIndex index = clang_createIndex(0, 0);
     if (index == NULL) {
+        free((void*)effective_args);
         return -1;
     }
 
@@ -1722,12 +1899,13 @@ int parse_c_clang(
     CXTranslationUnit tu = clang_parseTranslationUnit(
         index,
         file_path,
-        clang_args,
-        num_args,
+        effective_args != NULL ? effective_args : clang_args,
+        effective_num_args,
         NULL,
         0,
         options
     );
+    free((void*)effective_args);
 
     if (tu == NULL) {
         clang_disposeIndex(index);
@@ -1741,6 +1919,15 @@ int parse_c_clang(
         CXDiagnostic diag = clang_getDiagnostic(tu, i);
         enum CXDiagnosticSeverity severity = clang_getDiagnosticSeverity(diag);
         if (severity == CXDiagnostic_Error || severity == CXDiagnostic_Fatal) {
+            CXString diag_text = clang_formatDiagnostic(
+                diag,
+                clang_defaultDiagnosticDisplayOptions()
+            );
+            const char* diag_cstr = clang_getCString(diag_text);
+            if (diag_cstr != NULL && diag_cstr[0] != '\0') {
+                fprintf(stderr, "  [clang] %s\n", diag_cstr);
+            }
+            clang_disposeString(diag_text);
             overall_status = IR_STATUS_PARTIAL;
             clang_disposeDiagnostic(diag);
             break;
@@ -1764,18 +1951,35 @@ int parse_c_clang(
     );
     clang_enrich_entity_semantics(ir, tu_id, root_cursor, IR_TYPE_TRANSLATION_UNIT, IR_ROLE_NONE);
 
-    /* 6. Recursively visit all child cursors */
+    /* 6. Record file scan for #include tracking and visit all child cursors */
+    if (file_id != IR_INVALID_FILE_ID) {
+        file_include_table_mark_scanned(ir_get_include_table(ir), file_id);
+    }
+    size_t source_len = 0;
+    char* source_buf = clang_read_file_bytes(file_path, &source_len);
+
     ClangVisitorCtx ctx = {
         .ir = ir,
         .tu = tu,
         .file_id = file_id,
         .current_parent_id = tu_id,
         .target_file_path = file_path,
+        .source_buf = source_buf,
+        .source_len = source_len,
         .pending_role = IR_ROLE_NONE,
         .emit_stmt_expr = false
     };
 
     clang_visitChildren(root_cursor, clang_ast_visitor, &ctx);
+    free(source_buf);
+
+    file_include_table_resolve(
+        ir_get_include_table(ir),
+        ir,
+        NULL,
+        clang_args,
+        num_args
+    );
 
     /* 7. Clean up Clang AST allocations */
     clang_disposeTranslationUnit(tu);

@@ -3,7 +3,7 @@ Data Flow Graph (DFG) — Architecture and Design
 Project: AI Code Reviewer
 Subsystem: Data Flow Analysis
 Version: V1 Architecture
-Status: Design specification — implementation pending
+Status: V1 implemented in src/dfg/dfg.c (include/dfg/dfg.h)
 
 ---
 

@@ -12,9 +12,9 @@ all: test
 core-libs:
 	$(MAKE) -C $(ROOT) BUILD_DIR=$(ROOT_BUILD_DIR) all
 
-$(BUILD_DIR)/tests/test_pdg: pdg.c pdg.h test_pdg.c | core-libs
+$(BUILD_DIR)/tests/test_pdg: pdg.c pdg.h pdg_json.c pdg_json.h test_pdg.c | core-libs
 	@mkdir -p $(BUILD_DIR)/tests
-	$(CC) $(CPPFLAGS) $(CFLAGS) pdg.c test_pdg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) pdg.c pdg_json.c test_pdg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $@
 
 test: $(BUILD_DIR)/tests/test_pdg
 	$(BUILD_DIR)/tests/test_pdg

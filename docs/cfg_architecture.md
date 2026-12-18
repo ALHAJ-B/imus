@@ -3,7 +3,7 @@ Control Flow Graph (CFG) — Architecture and Design
 Project: AI Code Reviewer
 Subsystem: Control Flow Analysis
 Version: V1 Architecture
-Status: Design specification — implementation pending
+Status: V1 implemented in src/cfg/cfg.c (include/cfg/cfg.h)
 
 ---
 

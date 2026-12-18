@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Project Analysis Graphs</title>
+  <title>IMUS — Hierarchical Program Analysis Explorer</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -12,118 +12,299 @@
       color-scheme: light;
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       --bg: #f8fafc;
-      --panel: #fff;
+      --panel: #ffffff;
+      --panel-alt: #f1f5f9;
       --border: #e2e8f0;
       --text: #0f172a;
       --muted: #64748b;
       --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --violet: #7c3aed;
+      --rose: #e11d48;
+      --teal: #0d9488;
+      --amber: #d97706;
+      --slate: #475569;
       --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     * { box-sizing: border-box; }
     html, body { width: 100%; height: 100%; margin: 0; }
     body { display: flex; flex-direction: column; overflow: hidden; color: var(--text); background: var(--bg); font-size: 12px; }
     button, input, select { font: inherit; }
-    .topbar { min-height: 56px; padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
-    h1 { margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap; }
-    .toolbar { display: flex; align-items: center; gap: 8px; }
-    .toolbar label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; }
-    select, .toolbar button, .file-label { height: 30px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--panel); cursor: pointer; }
-    .toolbar button:hover, .file-label:hover { border-color: #93c5fd; background: #eff6ff; }
-    .file-label { display: inline-flex; align-items: center; }
-    #file-input { display: none; }
-    #workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 330px; }
-    #canvas-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(#dbe3ee .8px, transparent .8px); background-size: 20px 20px; }
+
+    /* Top Header & Controls */
+    .topbar { min-height: 52px; padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    .brand-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    h1 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+    .level-pill { padding: 3px 8px; border-radius: 999px; background: var(--blue-soft); color: var(--blue); border: 1px solid #bfdbfe; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+    .toolbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .toolbar label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; font-weight: 500; }
+    select, .toolbar button, .file-label { height: 29px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--panel); cursor: pointer; font-size: 11px; }
+    .toolbar button:hover:not(:disabled), .file-label:hover { border-color: #93c5fd; background: var(--blue-soft); }
+    .toolbar button:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
+    .file-label { display: inline-flex; align-items: center; font-weight: 500; }
+    .file-label.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .file-label.primary:hover { background: #1d4ed8; }
+    .hidden-input { display: none; }
+
+    /* Breadcrumb Navigation Bar */
+    .nav-bar { min-height: 36px; padding: 4px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border); background: #fcfdff; }
+    .nav-left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-x: auto; }
+    #back-button { height: 25px; padding: 0 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; font-size: 11px; font-weight: 500; white-space: nowrap; }
+    #back-button:hover:not(:disabled) { border-color: #93c5fd; background: var(--blue-soft); }
+    #back-button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #breadcrumbs { display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
+    .crumb { padding: 3px 7px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; }
+    .crumb:hover { background: var(--panel-alt); color: var(--text); }
+    .crumb.active { background: var(--blue-soft); border-color: #bfdbfe; color: #1e40af; font-weight: 600; cursor: default; }
+    .crumb-sep { color: #cbd5e1; font-size: 11px; user-select: none; }
+    #capability-badges { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .cap-badge { padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--panel-alt); color: var(--muted); font: 9px var(--mono); }
+    .cap-badge.ok { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
+    .cap-badge.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+
+    /* 3-Column Workspace */
+    #workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 280px minmax(0, 1fr) 340px; }
+
+    /* Left Navigator Sidebar */
+    #navigator { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); background: var(--panel); }
+    .nav-tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--border); background: var(--panel-alt); }
+    .nav-tab { height: 33px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; }
+    .nav-tab.active { background: var(--panel); color: var(--blue); border-bottom-color: var(--blue); }
+    .nav-controls { padding: 8px; display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--border); }
+    .nav-search { width: 100%; height: 27px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 11px; }
+    .scope-toggle-row { display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--muted); }
+    .nav-list { flex: 1; overflow-y: auto; padding: 4px 0; }
+    .tree-row { width: 100%; padding: 6px 10px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; border: 0; border-bottom: 1px solid #f8fafc; background: transparent; color: var(--text); cursor: pointer; text-align: left; }
+    .tree-row:hover { background: #f8fafc; }
+    .tree-row.selected { background: var(--blue-soft); color: #1e3a8a; font-weight: 600; }
+    .tree-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+    .tree-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 9px var(--mono); margin-top: 1px; }
+    .badge { padding: 1px 5px; border-radius: 4px; background: var(--panel-alt); color: var(--muted); font: 9px var(--mono); white-space: nowrap; }
+    .badge.dir { background: #eff6ff; color: #1d4ed8; }
+    .badge.hdr { background: #fef3c7; color: #92400e; }
+    .badge.src { background: #e0f2fe; color: #0369a1; }
+    .badge.err { background: #ffe4e6; color: #be123c; }
+    .badge.fn { background: #dcfce7; color: #166534; }
+
+    /* Center SVG Graph Canvas */
+    #canvas-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(#dbe3ee .85px, transparent .85px); background-size: 20px 20px; }
     #canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
     #canvas.dragging { cursor: grabbing; }
-    #inspector { min-width: 0; min-height: 0; padding: 18px 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel); }
-    #inspector h2 { margin: 0 0 6px; font-size: 14px; overflow-wrap: anywhere; }
-    .muted { color: var(--muted); }
-    .section { margin-top: 16px; }
-    .section h3 { margin: 0 0 7px; color: var(--muted); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
-    pre { max-height: 220px; padding: 9px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; color: #075985; background: #f0f9ff; font: 10px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-    dl { display: grid; grid-template-columns: 90px 1fr; gap: 5px 8px; margin: 0; }
-    dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
-    .links { display: grid; gap: 5px; }
-    .links button { padding: 6px 7px; border: 1px solid var(--border); border-radius: 5px; background: white; color: var(--text); cursor: pointer; text-align: left; }
-    .links button:hover { border-color: #93c5fd; background: #eff6ff; }
-    #symbols { width: 330px; max-height: 235px; position: absolute; bottom: 34px; left: 12px; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; background: rgba(255,255,255,.97); box-shadow: 0 5px 18px rgba(15,23,42,.12); }
-    #symbols header { padding: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--border); }
-    #symbols h2 { margin: 0; font-size: 11px; }
-    #symbol-search { width: 150px; height: 25px; padding: 0 7px; border: 1px solid var(--border); border-radius: 4px; font-size: 10px; }
-    #symbol-list { overflow: auto; }
-    .symbol-row { width: 100%; padding: 6px 8px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; border: 0; border-bottom: 1px solid #f1f5f9; background: transparent; cursor: pointer; text-align: left; }
-    .symbol-row:hover, .symbol-row.selected { background: #eff6ff; }
-    .symbol-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .symbol-meta { color: var(--muted); font: 9px var(--mono); }
-    #status { position: absolute; bottom: 8px; left: 12px; max-width: calc(100% - 24px); padding: 4px 7px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); background: rgba(255,255,255,.93); font: 9px var(--mono); }
-    #status.error { color: #be123c; border-color: #fecdd3; }
-    .edge { fill: none; stroke-width: 1.7px; vector-effect: non-scaling-stroke; cursor: pointer; }
-    .edge.data { stroke: #2563eb; }
-    .edge.memory { stroke: #e11d48; stroke-dasharray: 5 4; }
-    .edge.control { stroke: #7c3aed; }
-    .edge.flow { stroke: #64748b; }
+    #empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 28px; color: var(--muted); text-align: center; pointer-events: none; line-height: 1.6; }
+    #empty[hidden] { display: none; }
+    #status { position: absolute; bottom: 10px; left: 12px; max-width: calc(100% - 24px); padding: 4px 8px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); background: rgba(255,255,255,.94); font: 10px var(--mono); }
+    #status.error { color: #be123c; border-color: #fecdd3; background: #fff1f2; }
+
+    /* SVG Edges & Nodes */
+    .edge { fill: none; stroke-width: 1.85px; stroke-linecap: round; stroke-linejoin: round; cursor: pointer; }
+    .edge:hover { stroke-width: 2.8px; }
+    .edge.data { stroke: var(--blue); }
+    .edge.memory { stroke: var(--rose); stroke-dasharray: 6 4; }
+    .edge.control { stroke: var(--violet); }
+    .edge.flow { stroke: var(--slate); }
+    .edge.include { stroke: var(--teal); }
+    .edge.call { stroke: #16a34a; }
+    .edge.unresolved { stroke: var(--amber); stroke-dasharray: 5 3.5; }
+    .edge.type { stroke: #0284c7; stroke-dasharray: 2 3; }
+    .edge.decl { stroke: #6366f1; }
+    .edge-label { fill: #475569; font: 8.5px var(--mono); pointer-events: none; }
+
+    /* Floating Collapsible Graph Legend (Arrows & Box Colors) */
+    .graph-legend { width: 296px; max-height: calc(100% - 24px); position: absolute; bottom: 10px; right: 12px; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 4px 16px rgba(15, 23, 42, 0.09); z-index: 2; }
+    .graph-legend.collapsed { width: auto; }
+    .legend-toggle { width: 100%; padding: 6px 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text); font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; cursor: pointer; }
+    .legend-toggle:hover { background: var(--panel-alt); }
+    .legend-body { padding: 4px 10px 9px; overflow-y: auto; border-top: 1px solid var(--border); }
+    .graph-legend.collapsed .legend-body { display: none; }
+    .legend-table { width: 100%; border-collapse: collapse; }
+    .legend-table + .legend-table { margin-top: 8px; }
+    .legend-table thead th { padding: 3px 0; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 8.5px; font-weight: 700; text-align: left; text-transform: uppercase; letter-spacing: 0.05em; }
+    .legend-table td { padding: 3.5px 4px 2.5px 0; color: #334155; font-size: 9.5px; vertical-align: middle; line-height: 1.25; }
+    .legend-table td.key-col { width: 106px; font-weight: 600; color: var(--text); white-space: nowrap; }
+    .arrow-key { width: 22px; margin-right: 6px; display: inline-block; position: relative; border-top: 2px solid currentColor; vertical-align: middle; }
+    .arrow-key.dashed { border-top-style: dashed; }
+    .arrow-key.dotted { border-top-style: dotted; border-top-width: 2.2px; }
+    .arrow-key::after { width: 0; height: 0; position: absolute; top: -4px; right: -1px; border-top: 3px solid transparent; border-bottom: 3px solid transparent; border-left: 5px solid currentColor; content: ""; }
+    .box-key { width: 14px; height: 10px; margin-right: 7px; display: inline-block; border-radius: 2.5px; border: 1.3px solid #cbd5e1; background: #fff; vertical-align: middle; }
+    .box-key.module { background: #eff6ff; border-color: #93c5fd; }
+    .box-key.group { background: rgba(37, 99, 235, 0.06); border-color: #93c5fd; border-style: dashed; }
+    .box-key.hdr { background: #fffbeb; border-color: #fcd34d; }
+    .box-key.src { background: #f0f9ff; border-color: #7dd3fc; }
+    .box-key.fn { background: #f0fdf4; border-color: #86efac; }
+    .box-key.type { background: #f5f3ff; border-color: #c4b5fd; }
+    .box-key.entry { background: #1e293b; border-color: #0f172a; }
+    .box-key.ext { background: #fff7ed; border-color: #fdba74; border-style: dashed; }
+
+    .group-node > rect { fill: rgba(37, 99, 235, 0.035); stroke: #93c5fd; stroke-width: 1.4px; stroke-dasharray: 6 4; cursor: pointer; }
+    .group-node.selected > rect { stroke: var(--blue); stroke-width: 2.2px; fill: rgba(37, 99, 235, 0.07); }
+    .group-title { fill: #1e40af; font: 600 10px Inter, sans-serif; pointer-events: none; }
+    .group-sub { fill: var(--muted); font: 9px var(--mono); pointer-events: none; }
+
     .node { cursor: pointer; }
-    .node rect { fill: #fff; stroke: #cbd5e1; stroke-width: 1px; filter: drop-shadow(0 1px 3px rgba(15,23,42,.08)); }
+    .node rect { fill: #fff; stroke: #cbd5e1; stroke-width: 1.1px; filter: drop-shadow(0 1px 3px rgba(15,23,42,.07)); }
+    .node.module rect { fill: #eff6ff; stroke: #93c5fd; }
+    .node.file-hdr rect { fill: #fffbeb; stroke: #fcd34d; }
+    .node.file-src rect { fill: #f0f9ff; stroke: #7dd3fc; }
+    .node.fn-def rect { fill: #f0fdf4; stroke: #86efac; }
+    .node.type-def rect { fill: #f5f3ff; stroke: #c4b5fd; }
+    .node.external rect { fill: #fff7ed; stroke: #fdba74; stroke-dasharray: 4 3; }
     .node.control rect { fill: #faf5ff; stroke: #c4b5fd; }
     .node.entry rect { fill: #1e293b; stroke: #0f172a; }
-    .node.selected rect { fill: #eff6ff; stroke: var(--blue); stroke-width: 2px; }
+    .node.selected rect { fill: #eff6ff; stroke: var(--blue); stroke-width: 2.2px; }
     .node.entry.selected rect { fill: #1e3a8a; }
-    .node-kind { fill: #64748b; font: 8px Inter, sans-serif; font-weight: 600; pointer-events: none; }
-    .node-label { fill: #0f172a; font: 10px var(--mono); pointer-events: none; }
-    .node.entry .node-kind, .node.entry .node-label { fill: #f8fafc; }
+    .node-kind { fill: #64748b; font: 600 8px Inter, sans-serif; pointer-events: none; }
+    .node-label { fill: #0f172a; font: 500 10px var(--mono); pointer-events: none; }
+    .node-sub { fill: #64748b; font: 8.5px var(--mono); pointer-events: none; }
+    .node.entry .node-kind, .node.entry .node-label, .node.entry .node-sub { fill: #f8fafc; }
     .node.control .node-kind { fill: #6d28d9; }
-    #empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; color: var(--muted); text-align: center; pointer-events: none; }
-    #empty[hidden] { display: none; }
-    @media (max-width: 850px) {
-      .topbar { align-items: flex-start; flex-direction: column; }
-      .toolbar { width: 100%; overflow-x: auto; }
-      #workspace { grid-template-columns: minmax(0, 1fr) minmax(260px, 35%); }
-      #symbols { width: min(330px, calc(100% - 24px)); }
+
+    /* Right Details & Drill-Down Inspector */
+    #inspector { min-width: 0; min-height: 0; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel); }
+    #inspector h2 { margin: 0 0 6px; font-size: 14px; overflow-wrap: anywhere; }
+    .muted { color: var(--muted); }
+    .action-bar { display: grid; gap: 6px; margin: 10px 0 14px; }
+    .action-btn { padding: 7px 10px; border: 1px solid #93c5fd; border-radius: 6px; background: var(--blue-soft); color: #1d4ed8; font-size: 11px; font-weight: 600; cursor: pointer; text-align: left; }
+    .action-btn:hover { background: #dbeafe; }
+    .action-btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .action-btn.primary:hover { background: #1d4ed8; }
+    .section { margin-top: 15px; }
+    .section h3 { margin: 0 0 7px; color: var(--muted); font-size: 9px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    pre { max-height: 220px; padding: 9px; margin: 0; overflow: auto; border: 1px solid var(--border); border-radius: 6px; color: #075985; background: #f0f9ff; font: 10px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    dl { display: grid; grid-template-columns: 98px 1fr; gap: 5px 8px; margin: 0; }
+    dt { color: var(--muted); font-size: 11px; }
+    dd { margin: 0; overflow-wrap: anywhere; font-size: 11px; }
+    .links { display: grid; gap: 5px; }
+    .links button { padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; background: #fff; color: var(--text); cursor: pointer; text-align: left; font-size: 11px; }
+    .links button:hover { border-color: #93c5fd; background: var(--blue-soft); }
+
+    @media (max-width: 1024px) {
+      #workspace { grid-template-columns: 230px minmax(0, 1fr) 290px; }
     }
-    @media (max-width: 650px) {
+    @media (max-width: 760px) {
       body { overflow: auto; }
-      #workspace { min-height: 900px; display: flex; flex-direction: column; }
-      #canvas-pane { height: 600px; flex: none; }
-      #inspector { min-height: 300px; border-top: 1px solid var(--border); border-left: 0; }
+      #workspace { display: flex; flex-direction: column; min-height: 980px; }
+      #navigator { height: 240px; border-right: 0; border-bottom: 1px solid var(--border); }
+      #canvas-pane { height: 480px; flex: none; }
+      #inspector { min-height: 260px; border-left: 0; border-top: 1px solid var(--border); }
     }
   </style>
 </head>
 <body>
   <header class="topbar">
-    <h1 id="page-title">Project Analysis Graphs</h1>
+    <div class="brand-row">
+      <h1 id="page-title">IMUS Explorer</h1>
+      <span id="level-pill" class="level-pill">No Data</span>
+    </div>
     <div class="toolbar" aria-label="Graph controls">
-      <label>Graph <select id="graph-kind" disabled><option>Load a graph bundle</option></select></label>
+      <label>Graph <select id="graph-kind" disabled><option>Load export</option></select></label>
       <label>Edges <select id="edge-filter" disabled><option value="all">All edges</option></select></label>
-      <label>Labels <select id="label-mode" disabled><option value="name">Operation</option><option value="source">Source code</option></select></label>
+      <label>Labels <select id="label-mode" disabled><option value="name">Summary</option><option value="source">Source / Path</option></select></label>
       <button id="fit-button" type="button" disabled>Fit</button>
       <button id="reset-button" type="button" disabled>Reset</button>
-      <label class="file-label" for="file-input">Open JSON</label>
-      <input id="file-input" type="file" accept=".json,application/json">
+      <label class="file-label primary" for="folder-input" title="Open an exported directory containing project.analysis.json and functions/">Open Folder</label>
+      <input id="folder-input" class="hidden-input" type="file" webkitdirectory multiple>
+      <label class="file-label" for="file-input" title="Open project.analysis.json or a standalone function .json bundle">Open JSON</label>
+      <input id="file-input" class="hidden-input" type="file" accept=".json,application/json">
     </div>
   </header>
+
+  <nav class="nav-bar" aria-label="Hierarchy navigation">
+    <div class="nav-left">
+      <button id="back-button" type="button" disabled title="Return to previous view (Alt+Left)">← Back</button>
+      <div id="breadcrumbs"><span class="muted">Open an analysis folder or JSON bundle to begin exploring.</span></div>
+    </div>
+    <div id="capability-badges"></div>
+  </nav>
+
   <main id="workspace">
+    <aside id="navigator" aria-label="Repository and symbol navigator">
+      <div class="nav-tabs" role="tablist">
+        <button id="tab-files" class="nav-tab active" type="button" role="tab" aria-selected="true">Files &amp; Modules</button>
+        <button id="tab-symbols" class="nav-tab" type="button" role="tab" aria-selected="false">Symbols</button>
+      </div>
+      <div class="nav-controls">
+        <input id="nav-search" class="nav-search" type="search" placeholder="Filter files, modules, or symbols…" aria-label="Filter navigator">
+        <div id="symbol-scope-bar" class="scope-toggle-row" hidden>
+          <span id="symbol-scope-label">Scoped to current view</span>
+          <label><input id="all-symbols-toggle" type="checkbox"> All repo</label>
+        </div>
+      </div>
+      <div id="nav-list" class="nav-list">
+        <p class="muted" style="padding: 8px 12px;">No repository or bundle loaded.</p>
+      </div>
+    </aside>
+
     <section id="canvas-pane" aria-label="Interactive graph canvas">
-      <svg id="canvas" role="img" aria-label="Analysis graph">
+      <svg id="canvas" role="img" aria-label="Program analysis graph">
         <defs>
-          <marker id="arrow-data" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"></path></marker>
-          <marker id="arrow-memory" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#e11d48"></path></marker>
-          <marker id="arrow-control" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"></path></marker>
-          <marker id="arrow-flow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"></path></marker>
+          <marker id="arrow-data" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"></path></marker>
+          <marker id="arrow-memory" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#e11d48"></path></marker>
+          <marker id="arrow-control" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"></path></marker>
+          <marker id="arrow-flow" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"></path></marker>
+          <marker id="arrow-include" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0d9488"></path></marker>
+          <marker id="arrow-call" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#16a34a"></path></marker>
+          <marker id="arrow-unresolved" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#d97706"></path></marker>
+          <marker id="arrow-type" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0284c7"></path></marker>
+          <marker id="arrow-decl" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#6366f1"></path></marker>
         </defs>
         <g id="viewport"></g>
       </svg>
-      <div id="empty">Open a bundled analysis JSON to explore its CFG, DFG, and PDG.</div>
-      <section id="symbols" aria-label="Symbol table">
-        <header><h2>Symbols</h2><input id="symbol-search" type="search" placeholder="Filter symbols" aria-label="Filter symbols"></header>
-        <div id="symbol-list"><p class="muted" style="padding:0 8px">Load a bundle to list symbols.</p></div>
+      <div id="empty">
+        <div>
+          <strong>IMUS Multi-Level Graph Explorer</strong><br>
+          Click <b>Open Folder</b> to load a two-tier export directory (<code>project.analysis.json</code> + <code>functions/</code>),<br>
+          or <b>Open JSON</b> to inspect a standalone project index or function bundle.
+        </div>
+      </div>
+      <section id="graph-legend" class="graph-legend" aria-label="Graph color and style legend">
+        <button id="legend-toggle" class="legend-toggle" type="button" aria-expanded="true">
+          <span>Graph Legend</span>
+          <span id="legend-chevron">▾</span>
+        </button>
+        <div class="legend-body">
+          <table class="legend-table" aria-label="Arrow color and line styles">
+            <thead>
+              <tr><th>Arrow</th><th>Meaning</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#16a34a"></span>Call</td><td>Direct resolved function call</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#0d9488"></span>Include</td><td><code>#include</code> file dependency</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#6366f1"></span>Decl / Ref</td><td>Decl ↔ Def or global/fn ref</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#2563eb"></span>Data Flow</td><td>Value / def-use dependency</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#7c3aed"></span>Control Dep</td><td>Branch / predicate control</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#475569"></span>Control Flow</td><td>CFG execution path transfer</td></tr>
+              <tr><td class="key-col"><span class="arrow-key dashed" style="color:#e11d48"></span>Memory Dep</td><td>Load/store or alias dependency</td></tr>
+              <tr><td class="key-col"><span class="arrow-key dashed" style="color:#d97706"></span>Unresolved</td><td>External or indirect target</td></tr>
+              <tr><td class="key-col"><span class="arrow-key dotted" style="color:#0284c7"></span>Type Ref</td><td>Struct / union / typedef use</td></tr>
+            </tbody>
+          </table>
+          <table class="legend-table" aria-label="Box colors and border styles">
+            <thead>
+              <tr><th>Box</th><th>Meaning</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="key-col"><span class="box-key module"></span>Module</td><td>Directory component</td></tr>
+              <tr><td class="key-col"><span class="box-key group"></span>Container</td><td>Module or record scope group</td></tr>
+              <tr><td class="key-col"><span class="box-key hdr"></span>Header</td><td>C header file (<code>.h</code>)</td></tr>
+              <tr><td class="key-col"><span class="box-key src"></span>Source</td><td>C translation unit (<code>.c</code>)</td></tr>
+              <tr><td class="key-col"><span class="box-key fn"></span>Function</td><td>Function definition / prototype</td></tr>
+              <tr><td class="key-col"><span class="box-key type"></span>Type / Ctrl</td><td>Type def, branch, or CFG exit</td></tr>
+              <tr><td class="key-col"><span class="box-key entry"></span>Entry</td><td>Function or CFG entry point</td></tr>
+              <tr><td class="key-col"><span class="box-key"></span>Op / Block</td><td>Operation, block, or variable</td></tr>
+              <tr><td class="key-col"><span class="box-key ext"></span>Unresolved</td><td>External or unresolved entity</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
       <div id="status" role="status">No graph loaded</div>
     </section>
+
     <aside id="inspector" aria-live="polite">
       <h2>Details</h2>
-      <p class="muted">Select a graph node, edge, or symbol to inspect it and navigate dependencies.</p>
+      <p class="muted">Select any module, file, symbol, operation node, or edge to inspect metadata and drill across abstraction levels.</p>
     </aside>
   </main>
+
   <script src="https://cdn.jsdelivr.net/npm/elkjs@0.9.3/lib/elk.bundled.js"></script>
   <script src="./analysis.js"></script>
 </body>

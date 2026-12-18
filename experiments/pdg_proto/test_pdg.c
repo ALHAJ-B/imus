@@ -1,11 +1,13 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ir.h"
 #include "cfg/cfg.h"
 #include "dfg/dfg.h"
 #include "pdg.h"
+#include "pdg_json.h"
 
 static SourceRange make_range(FileID file_id, uint64_t position) {
     SourceRange range = {
@@ -335,11 +337,72 @@ static void test_loop_body_control_dependence(void) {
     ir_destroy(ir);
 }
 
+static void test_non_terminating_loop_and_json_certainty(void) {
+    IR* ir = ir_create();
+    assert(ir != NULL);
+    FileID file_id = ir_register_file(ir, "pdg_forever.c");
+    TypeID int_type = type_table_intern_builtin(ir_get_type_table(ir), BUILTIN_INT);
+    EntityID unit = add_entity(ir, file_id, IR_TYPE_TRANSLATION_UNIT, "pdg_forever.c",
+        IR_INVALID_ID, IR_ROLE_NONE, TYPE_INVALID_ID, 0);
+    EntityID function = add_entity(ir, file_id, IR_TYPE_FUNCTION_DEF, "forever_loop",
+        unit, IR_ROLE_NONE, TYPE_INVALID_ID, 1);
+    add_entity(ir, file_id, IR_TYPE_PARAMETER, "flag", function,
+        IR_ROLE_NONE, int_type, 2);
+    EntityID value_var = add_entity(ir, file_id, IR_TYPE_VARIABLE, "value", function,
+        IR_ROLE_NONE, int_type, 3);
+    add_entity(ir, file_id, IR_TYPE_LITERAL, "0", value_var,
+        IR_ROLE_INIT, int_type, 4);
+
+    /* `for (;;) { if (flag) value = 1; }` -> CFG synthetic EXIT block is unreachable */
+    EntityID for_stmt = add_entity(ir, file_id, IR_TYPE_FOR_STMT, NULL, function,
+        IR_ROLE_NONE, TYPE_INVALID_ID, 5);
+    EntityID body = add_entity(ir, file_id, IR_TYPE_COMPOUND_STMT, NULL, for_stmt,
+        IR_ROLE_BODY, TYPE_INVALID_ID, 6);
+    EntityID if_stmt = add_entity(ir, file_id, IR_TYPE_IF_STMT, NULL, body,
+        IR_ROLE_NONE, TYPE_INVALID_ID, 7);
+    add_entity(ir, file_id, IR_TYPE_REFERENCE_EXPR, "flag", if_stmt,
+        IR_ROLE_CONDITION, int_type, 8);
+    EntityID assign = add_entity(ir, file_id, IR_TYPE_ASSIGNMENT_EXPR, "=", if_stmt,
+        IR_ROLE_THEN, int_type, 9);
+    add_entity(ir, file_id, IR_TYPE_REFERENCE_EXPR, "value", assign,
+        IR_ROLE_LHS, int_type, 10);
+    add_entity(ir, file_id, IR_TYPE_LITERAL, "1", assign,
+        IR_ROLE_RHS, int_type, 11);
+
+    CFG* cfg = cfg_build_function(ir, function);
+    assert(cfg != NULL);
+    DFG* dfg = dfg_build_function(ir, function, cfg);
+    assert(dfg != NULL);
+    PDG* pdg = pdg_build_function(ir, cfg, dfg);
+    assert(pdg != NULL);
+    assert(pdg->status == PDG_STATUS_PARTIAL);
+    assert(pdg_validate(pdg, ir, cfg, dfg, NULL) == 0);
+
+    /* Verify JSON exporter emits string certainty enums ("CONFIRMED") rather than raw integers */
+    FILE* tmp = tmpfile();
+    assert(tmp != NULL);
+    assert(analysis_graphs_write_json(tmp, ir, cfg, dfg, pdg) == 0);
+    rewind(tmp);
+    char json_buf[8192];
+    size_t n = fread(json_buf, 1, sizeof(json_buf) - 1, tmp);
+    json_buf[n] = '\0';
+    fclose(tmp);
+
+    assert(strstr(json_buf, "\"certainty\":\"CONFIRMED\"") != NULL);
+    assert(strstr(json_buf, "\"certainty\":1") == NULL);
+
+    pdg_destroy(pdg);
+    dfg_destroy(dfg);
+    cfg_destroy(cfg);
+    ir_destroy(ir);
+}
+
 int main(void) {
     puts("=== Running operation-level PDG prototype tests ===");
     test_diamond_phi_and_backward_control_path();
     test_single_branch_does_not_control_preceding_init();
     test_loop_body_control_dependence();
+    test_non_terminating_loop_and_json_certainty();
     puts("All PDG prototype tests passed.");
     return 0;
 }

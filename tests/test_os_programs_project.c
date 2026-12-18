@@ -1,6 +1,7 @@
 #include "ir_ingestion.h"
 #include "cfg/cfg.h"
 #include "dfg/dfg.h"
+#include "export/analysis_json.h"
 #include "pdg.h"
 #include "pdg_json.h"
 
@@ -172,12 +173,16 @@ static void analyze_project(
     int clang_arg_count
 ) {
     IR* ir = ir_create();
-    if (ir == NULL) {
-        fprintf(stderr, "could not create IR\n");
+    TUTable* tus = tu_table_create();
+    if (ir == NULL || tus == NULL) {
+        fprintf(stderr, "could not create IR/TUTable\n");
+        tu_table_destroy(tus);
+        ir_destroy(ir);
         exit(EXIT_FAILURE);
     }
 
     IRIngestionConfig config = ir_ingestion_default_config(frontend);
+    config.tu_table = tus;
     config.clang_args = clang_args;
     config.num_clang_args = clang_arg_count;
     config.excluded_directory_names = excluded_directories;
@@ -198,6 +203,7 @@ static void analyze_project(
             report.ingested_files,
             report.failed_files
         );
+        tu_table_destroy(tus);
         ir_destroy(ir);
         exit(EXIT_FAILURE);
     }
@@ -226,6 +232,7 @@ static void analyze_project(
             resolved_calls,
             unresolved_calls
         );
+        tu_table_destroy(tus);
         ir_destroy(ir);
         exit(EXIT_FAILURE);
     }
@@ -249,6 +256,7 @@ static void analyze_project(
         fprintf(stderr, "could not create CFG/DFG tables\n");
         cfg_table_destroy(cfgs);
         dfg_table_destroy(dfgs);
+        tu_table_destroy(tus);
         ir_destroy(ir);
         exit(EXIT_FAILURE);
     }
@@ -261,10 +269,14 @@ static void analyze_project(
         fprintf(stderr, "%s: CFG/DFG construction failed\n", frontend_name);
         cfg_table_destroy(cfgs);
         dfg_table_destroy(dfgs);
+        tu_table_destroy(tus);
         ir_destroy(ir);
         exit(EXIT_FAILURE);
     }
-    printf("  CFGs=%d DFGs=%d\n", cfg_count, dfg_count);
+    printf("  CFGs=%d DFGs=%d includes=%zu\n",
+           cfg_count,
+           dfg_count,
+           file_include_table_count(ir_get_include_table_const(ir)));
 
     for (size_t i = 0;
          i < sizeof(representative_functions) / sizeof(representative_functions[0]);
@@ -279,8 +291,63 @@ static void analyze_project(
         );
     }
 
+    /* Build PDGs for all functions and export full multi-level two-tier project index */
+    size_t max_pdgs = cfg_table_count(cfgs);
+    PDG** all_pdgs = max_pdgs > 0 ? (PDG**)calloc(max_pdgs, sizeof(*all_pdgs)) : NULL;
+    size_t pdg_count = 0;
+    for (EntityID eid = 1; all_pdgs != NULL && eid <= ir_entity_count(ir); eid++) {
+        const IREntity* e = ir_get_entity_const(ir, eid);
+        if (e == NULL || e->type != IR_TYPE_FUNCTION_DEF) continue;
+        const CFG* f_cfg = cfg_table_get_for_function(cfgs, eid);
+        const DFG* f_dfg = dfg_table_get_for_function(dfgs, eid);
+        if (f_cfg == NULL || f_dfg == NULL) continue;
+        PDG* f_pdg = pdg_build_function(ir, f_cfg, f_dfg);
+        if (f_pdg != NULL && pdg_validate(f_pdg, ir, f_cfg, f_dfg, NULL) == 0) {
+            all_pdgs[pdg_count++] = f_pdg;
+        } else {
+            pdg_destroy(f_pdg);
+        }
+    }
+
+    char project_out_dir[PATH_MAX];
+    int p_len = snprintf(
+        project_out_dir,
+        sizeof(project_out_dir),
+        "%s/%s",
+        output_directory,
+        frontend_name
+    );
+    AnalysisExportOptions export_opts = analysis_export_default_options();
+    export_opts.project_root = project_root;
+    export_opts.analysis_level = "L3";
+    if (p_len <= 0 || (size_t)p_len >= sizeof(project_out_dir) ||
+        analysis_export_directory(
+            project_out_dir,
+            ir,
+            tus,
+            cfgs,
+            dfgs,
+            (const PDG* const*)all_pdgs,
+            pdg_count,
+            &export_opts) != 0) {
+        fprintf(stderr, "%s: failed to export two-tier project directory\n", frontend_name);
+        for (size_t i = 0; i < pdg_count; i++) pdg_destroy(all_pdgs[i]);
+        free(all_pdgs);
+        cfg_table_destroy(cfgs);
+        dfg_table_destroy(dfgs);
+        tu_table_destroy(tus);
+        ir_destroy(ir);
+        exit(EXIT_FAILURE);
+    }
+    printf("  Project index -> %s/project.analysis.json (%zu function bundles)\n",
+           project_out_dir,
+           pdg_count);
+
+    for (size_t i = 0; i < pdg_count; i++) pdg_destroy(all_pdgs[i]);
+    free(all_pdgs);
     cfg_table_destroy(cfgs);
     dfg_table_destroy(dfgs);
+    tu_table_destroy(tus);
     ir_destroy(ir);
 }
 
@@ -329,6 +396,9 @@ int main(int argc, char** argv) {
         clang_args,
         (int)(sizeof(clang_args) / sizeof(clang_args[0]))
     );
+#ifdef IMUS_NO_TREESITTER
+    printf("Tree-sitter libraries not installed on this host; exported Clang project graphs.\n");
+#else
     analyze_project(
         project_root,
         argv[2],
@@ -337,5 +407,6 @@ int main(int argc, char** argv) {
         clang_args,
         (int)(sizeof(clang_args) / sizeof(clang_args[0]))
     );
+#endif
     return EXIT_SUCCESS;
 }

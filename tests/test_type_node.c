@@ -75,6 +75,10 @@ int main(void) {
     assert(type_table_get_canonical(table, fn_aliased) == fn_raw);
     assert(type_table_get_canonical(table, fn_raw) == fn_raw);
 
+    /* Invalid NULL params with non-zero param_count must fail cleanly without NULL dereference */
+    assert(type_table_intern_function(table, int_t1, NULL, 2) == TYPE_INVALID_ID);
+    assert(type_table_intern_function(table, int_t1, NULL, 0) != TYPE_INVALID_ID);
+
     /* 5. Cleanup */
     type_table_destroy(table);
 

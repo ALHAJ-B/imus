@@ -389,13 +389,14 @@ static int postdominators_init(const CFG* cfg, PostDominators* info) {
         const BasicBlock* block = &cfg->blocks[i];
         info->reachable[i] = block->is_reachable;
     }
-    if ((size_t)cfg->exit_block > cfg->block_count ||
-        !info->reachable[cfg->exit_block - 1]) {
+    if ((size_t)cfg->exit_block > cfg->block_count) {
         return -1;
     }
 
     size_t exit_index = (size_t)cfg->exit_block - 1;
-    info->reaches_exit[exit_index] = true;
+    if (info->reachable[exit_index]) {
+        info->reaches_exit[exit_index] = true;
+    }
     bool changed;
     do {
         changed = false;

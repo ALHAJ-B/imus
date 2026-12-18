@@ -441,8 +441,15 @@ static EntityID resolve_callee_definition(
     }
 
     /*
-     * Priority 2: Same-TU / same-file reconciled function prototype.
+     * Priority 2: Same-TU / same-file function prototype.
+     * If the caller's TU explicitly declares this symbol (including `static` forward
+     * declarations or prototypes rejected during reconciliation due to incompatible
+     * signatures), that declaration governs visibility in this TU and must not fall
+     * through to global Priority-3 matching.
      */
+    bool saw_same_tu_decl = false;
+    EntityID same_tu_resolved = IR_INVALID_ID;
+    size_t same_tu_resolved_matches = 0;
     for (EntityID id = 1; id <= count; id++) {
         const IREntity* cand = ir_get_entity_const(ir, id);
         if (cand == NULL ||
@@ -452,11 +459,16 @@ static EntityID resolve_callee_definition(
             continue;
         }
         if (entities_share_tu(tu_table, caller_fn, cand)) {
+            saw_same_tu_decl = true;
             EntityID resolved = resolve_definition(ir, cand);
-            if (resolved != IR_INVALID_ID) {
-                return resolved;
+            if (resolved != IR_INVALID_ID && same_tu_resolved != resolved) {
+                same_tu_resolved = resolved;
+                same_tu_resolved_matches++;
             }
         }
+    }
+    if (saw_same_tu_decl) {
+        return same_tu_resolved_matches == 1 ? same_tu_resolved : IR_INVALID_ID;
     }
 
     /*
@@ -677,6 +689,9 @@ static EntityID resolve_reference_in_ir(
             }
             same_tu_decl = cand->id;
         }
+    }
+    if (same_tu_decl != IR_INVALID_ID) {
+        return same_tu_decl;
     }
 
     /* 3. Cross-file unique external global/function definition (respecting static linkage) */

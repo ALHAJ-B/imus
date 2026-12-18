@@ -8,6 +8,7 @@
 #include "ir_types.h"
 #include "ir_entity.h"
 #include "type_node.h"
+#include "file_include.h"
 
 typedef struct IR IR;
 
@@ -53,6 +54,11 @@ EntityID ir_find_entity_by_name(const IR* ir, const char* name, EntityID scope_i
 TypeTable* ir_get_type_table(IR* ir);
 const TypeTable* ir_get_type_table_const(const IR* ir);
 int ir_set_entity_type_id(IR* ir, EntityID entity_id, TypeID type_id);
+int ir_format_type(const IR* ir, TypeID type_id, char* buf, size_t buf_size);
+
+/* File-include dependency table owned by this IR (separate from AST entities). */
+FileIncludeTable* ir_get_include_table(IR* ir);
+const FileIncludeTable* ir_get_include_table_const(const IR* ir);
 
 /* Frontend semantic enrichment setters (0 / *_INVALID values are rejected) */
 int ir_set_entity_linkage(IR* ir, EntityID entity_id, IRLinkage linkage);

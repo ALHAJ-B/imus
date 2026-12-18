@@ -32,7 +32,10 @@ Thumbs.db
 
 # C / C++ Build Artifacts
 build/
+build-lima/
+build-pdg-proto/
 *.o
+*.d
 *.a
 *.dylib
 *.dSYM/

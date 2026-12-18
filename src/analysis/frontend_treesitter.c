@@ -968,6 +968,49 @@ static void ts_walk_cst_ex(
     EntityID new_entity_id = IR_INVALID_ID;
     IRChildRole assigned_role = pending_role != IR_ROLE_INVALID ? pending_role : IR_ROLE_NONE;
 
+    /* Syntactic #include directives: record in FileIncludeTable without adding AST entities */
+    if (strcmp(type, "preproc_include") == 0) {
+        TSNode path_node = ts_node_child_by_field_name(node, "path", 4);
+        if (!ts_node_is_null(path_node) && file_id != IR_INVALID_FILE_ID) {
+            const char* ptype = ts_node_type(path_node);
+            char* raw_text = ts_node_get_text(path_node, source_code);
+            if (raw_text != NULL) {
+                size_t rlen = strlen(raw_text);
+                IRIncludeKind ikind = IR_INCLUDE_KIND_UNKNOWN;
+                const char* clean_path = raw_text;
+                if (strcmp(ptype, "system_lib_string") == 0 ||
+                    (rlen >= 2 && raw_text[0] == '<' && raw_text[rlen - 1] == '>')) {
+                    ikind = IR_INCLUDE_KIND_SYSTEM;
+                    if (rlen >= 2 && raw_text[0] == '<' && raw_text[rlen - 1] == '>') {
+                        raw_text[rlen - 1] = '\0';
+                        clean_path = raw_text + 1;
+                    }
+                } else if (strcmp(ptype, "string_literal") == 0 ||
+                           (rlen >= 2 && raw_text[0] == '"' && raw_text[rlen - 1] == '"')) {
+                    ikind = IR_INCLUDE_KIND_LOCAL;
+                    if (rlen >= 2 && raw_text[0] == '"' && raw_text[rlen - 1] == '"') {
+                        raw_text[rlen - 1] = '\0';
+                        clean_path = raw_text + 1;
+                    }
+                }
+                if (clean_path[0] != '\0') {
+                    file_include_table_add(
+                        ir_get_include_table(ir),
+                        file_id,
+                        ikind,
+                        clean_path,
+                        NULL,
+                        IR_INVALID_FILE_ID,
+                        IR_INCLUDE_RES_UNRESOLVED,
+                        range
+                    );
+                }
+                free(raw_text);
+            }
+        }
+        return;
+    }
+
     /* Transparent syntactic wrappers: preserve pending_role and statement-expression context */
     if (strcmp(type, "expression_statement") == 0 ||
         strcmp(type, "parenthesized_expression") == 0) {
@@ -1065,50 +1108,63 @@ static void ts_walk_cst_ex(
      * 2. Declarations (Global variables, local variables, function prototypes, struct tags)
      */
     if (strcmp(type, "declaration") == 0) {
-        /* Check if declaration is a function prototype (e.g. Node *create_node(...);) */
-        TSNode declarator = ts_node_child_by_field_name(node, "declarator", 10);
-        TSNode fn_decl = ts_find_function_declarator(declarator);
-        if (!ts_node_is_null(fn_decl) && ts_is_function_entity_declarator(fn_decl)) {
-            TSNode id_node = ts_resolve_declarator_identifier(fn_decl);
-            char* fn_name = ts_node_get_text(id_node, source_code);
+        /* Check if declaration contains function prototype declarator(s) (e.g. Node *create_node(...);) */
+        TSNode first_declarator = ts_node_child_by_field_name(node, "declarator", 10);
+        TSNode first_fn_decl = ts_find_function_declarator(first_declarator);
+        if (!ts_node_is_null(first_fn_decl) && ts_is_function_entity_declarator(first_fn_decl)) {
+            uint32_t dcount = ts_node_child_count(node);
+            for (uint32_t i = 0; i < dcount; i++) {
+                const char* fname = ts_node_field_name_for_child(node, i);
+                if (fname == NULL || strcmp(fname, "declarator") != 0) {
+                    continue;
+                }
+                TSNode decl_item = ts_node_child(node, i);
+                TSNode fn_decl = ts_find_function_declarator(decl_item);
+                if (ts_node_is_null(fn_decl) || !ts_is_function_entity_declarator(fn_decl)) {
+                    continue;
+                }
+                TSNode id_node = ts_resolve_declarator_identifier(fn_decl);
+                char* fn_name = ts_node_get_text(id_node, source_code);
 
-            new_entity_id = ir_add_entity(
-                ir,
-                IR_TYPE_FUNCTION_DECL,
-                fn_name,
-                current_parent_id,
-                range,
-                IR_PROV_TREE_SITTER,
-                IR_STATUS_VALID
-            );
-            ts_enrich_declaration_semantics(
-                ir,
-                file_id,
-                new_entity_id,
-                IR_TYPE_FUNCTION_DECL,
-                fn_name,
-                node,
-                source_code,
-                assigned_role
-            );
+                EntityID proto_id = ir_add_entity(
+                    ir,
+                    IR_TYPE_FUNCTION_DECL,
+                    fn_name,
+                    current_parent_id,
+                    range,
+                    IR_PROV_TREE_SITTER,
+                    IR_STATUS_VALID
+                );
+                ts_enrich_declaration_semantics(
+                    ir,
+                    file_id,
+                    proto_id,
+                    IR_TYPE_FUNCTION_DECL,
+                    fn_name,
+                    node,
+                    source_code,
+                    assigned_role
+                );
 
-            if (fn_name) free(fn_name);
+                if (fn_name) free(fn_name);
 
-            TypeID function_type = ts_function_type_id(
-                ir,
-                file_id,
-                node,
-                declarator,
-                fn_decl,
-                source_code
-            );
-            if (function_type != TYPE_INVALID_ID) {
-                ir_set_entity_type_id(ir, new_entity_id, function_type);
+                TypeID function_type = ts_function_type_id(
+                    ir,
+                    file_id,
+                    node,
+                    decl_item,
+                    fn_decl,
+                    source_code
+                );
+                if (function_type != TYPE_INVALID_ID) {
+                    ir_set_entity_type_id(ir, proto_id, function_type);
+                }
+
+                ts_extract_parameters(fn_decl, ir, file_id, proto_id, source_code);
             }
-
-            ts_extract_parameters(fn_decl, ir, file_id, new_entity_id, source_code);
             return;
         }
+        TSNode declarator = first_declarator;
 
         /* Standalone or inline struct/union/enum specifier inside declaration */
         TSNode struct_spec = ts_find_child_by_type(node, "struct_specifier");
@@ -1255,32 +1311,60 @@ static void ts_walk_cst_ex(
             for (uint32_t i = 0; i < count; i++) {
                 TSNode field_decl = ts_node_child(field_list, i);
                 if (strcmp(ts_node_type(field_decl), "field_declaration") == 0) {
-                    TSNode decl_node = ts_node_child_by_field_name(field_decl, "declarator", 10);
-                    TSNode id_node = ts_resolve_declarator_identifier(decl_node);
-                    char* field_name = ts_node_get_text(id_node, source_code);
                     SourceRange field_range = ts_node_to_range(field_decl, file_id);
+                    uint32_t fchild_count = ts_node_child_count(field_decl);
+                    bool emitted_declarator = false;
+                    for (uint32_t j = 0; j < fchild_count; j++) {
+                        const char* fname = ts_node_field_name_for_child(field_decl, j);
+                        if (fname == NULL || strcmp(fname, "declarator") != 0) {
+                            continue;
+                        }
+                        emitted_declarator = true;
+                        TSNode decl_node = ts_node_child(field_decl, j);
+                        TSNode id_node = ts_resolve_declarator_identifier(decl_node);
+                        char* field_name = ts_node_get_text(id_node, source_code);
 
-                    EntityID field_id = ir_add_entity(
-                        ir,
-                        IR_TYPE_FIELD,
-                        field_name,
-                        new_entity_id,
-                        field_range,
-                        IR_PROV_TREE_SITTER,
-                        IR_STATUS_VALID
-                    );
-                    ts_set_non_object_semantics(ir, field_id, IR_STORAGE_NONE, IR_ROLE_NONE);
-                    TypeID field_type = ts_type_from_declaration(
-                        ir,
-                        file_id,
-                        field_decl,
-                        decl_node,
-                        source_code
-                    );
-                    if (field_type != TYPE_INVALID_ID) {
-                        ir_set_entity_type_id(ir, field_id, field_type);
+                        EntityID field_id = ir_add_entity(
+                            ir,
+                            IR_TYPE_FIELD,
+                            field_name,
+                            new_entity_id,
+                            field_range,
+                            IR_PROV_TREE_SITTER,
+                            IR_STATUS_VALID
+                        );
+                        ts_set_non_object_semantics(ir, field_id, IR_STORAGE_NONE, IR_ROLE_NONE);
+                        TypeID field_type = ts_type_from_declaration(
+                            ir,
+                            file_id,
+                            field_decl,
+                            decl_node,
+                            source_code
+                        );
+                        if (field_type != TYPE_INVALID_ID) {
+                            ir_set_entity_type_id(ir, field_id, field_type);
+                        }
+                        if (field_name) free(field_name);
                     }
-                    if (field_name) free(field_name);
+                    if (!emitted_declarator) {
+                        /* Anonymous bitfield or unnamed member fallback */
+                        TSNode decl_node = ts_node_child_by_field_name(field_decl, "declarator", 10);
+                        if (!ts_node_is_null(decl_node)) {
+                            TSNode id_node = ts_resolve_declarator_identifier(decl_node);
+                            char* field_name = ts_node_get_text(id_node, source_code);
+                            EntityID field_id = ir_add_entity(
+                                ir,
+                                IR_TYPE_FIELD,
+                                field_name,
+                                new_entity_id,
+                                field_range,
+                                IR_PROV_TREE_SITTER,
+                                IR_STATUS_VALID
+                            );
+                            ts_set_non_object_semantics(ir, field_id, IR_STORAGE_NONE, IR_ROLE_NONE);
+                            if (field_name) free(field_name);
+                        }
+                    }
                 }
             }
         }
@@ -2099,7 +2183,7 @@ static void ts_walk_cst_ex(
  */
 
 int parse_c_treesitter(IR* ir, FileID file_id, const char* source_code, size_t length) {
-    if (ir == NULL || source_code == NULL) {
+    if (ir == NULL || source_code == NULL || length > UINT32_MAX) {
         return -1;
     }
 
@@ -2121,7 +2205,7 @@ int parse_c_treesitter(IR* ir, FileID file_id, const char* source_code, size_t l
     }
 
     /* 2. Parse C-active source while retaining byte offsets for original text */
-    TSTree* tree = ts_parser_parse_string(parser, NULL, prepared_source, length);
+    TSTree* tree = ts_parser_parse_string(parser, NULL, prepared_source, (uint32_t)length);
     free(prepared_source);
     if (tree == NULL) {
         ts_parser_delete(parser);
@@ -2147,11 +2231,16 @@ int parse_c_treesitter(IR* ir, FileID file_id, const char* source_code, size_t l
     );
     ts_set_non_object_semantics(ir, tu_id, IR_STORAGE_NONE, IR_ROLE_NONE);
 
-    /* 4. Recursively walk CST and emit IR entities */
+    /* 4. Mark file scanned for #include tracking and walk CST */
+    if (file_id != IR_INVALID_FILE_ID) {
+        file_include_table_mark_scanned(ir_get_include_table(ir), file_id);
+    }
     uint32_t child_count = ts_node_child_count(root_node);
     for (uint32_t i = 0; i < child_count; i++) {
         ts_walk_cst(ts_node_child(root_node, i), ir, file_id, tu_id, source_code);
     }
+
+    file_include_table_resolve(ir_get_include_table(ir), ir, NULL, NULL, 0);
 
     /* 5. Clean up Tree-sitter allocations */
     ts_tree_delete(tree);

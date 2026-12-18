@@ -75,19 +75,28 @@ static const char* edge_kind_name(PDGEdgeKind kind) {
     }
 }
 
-static const char* edge_certainty_name(const PDGEdge* edge) {
-    if (edge->kind == PDG_EDGE_CONTROL_DEP) {
-        switch (edge->control_certainty) {
-            case CFG_CERTAINTY_CONFIRMED: return "CONFIRMED";
-            case CFG_CERTAINTY_POSSIBLE: return "POSSIBLE";
-            default: return "UNKNOWN";
-        }
+static const char* cfg_certainty_name(CFGEdgeCertainty certainty) {
+    switch (certainty) {
+        case CFG_CERTAINTY_CONFIRMED: return "CONFIRMED";
+        case CFG_CERTAINTY_POSSIBLE: return "POSSIBLE";
+        case CFG_CERTAINTY_UNRESOLVED: return "UNRESOLVED";
+        default: return "UNKNOWN";
     }
-    switch (edge->data_certainty) {
+}
+
+static const char* dfg_certainty_name(DFGCertainty certainty) {
+    switch (certainty) {
         case DFG_CERTAINTY_CONFIRMED: return "CONFIRMED";
         case DFG_CERTAINTY_POSSIBLE: return "POSSIBLE";
         default: return "UNKNOWN";
     }
+}
+
+static const char* edge_certainty_name(const PDGEdge* edge) {
+    if (edge->kind == PDG_EDGE_CONTROL_DEP) {
+        return cfg_certainty_name(edge->control_certainty);
+    }
+    return dfg_certainty_name(edge->data_certainty);
 }
 
 static void write_source_range(FILE* output, const IREntity* entity) {
@@ -464,13 +473,13 @@ static void write_cfg_graph(FILE* output, const IR* ir, const CFG* cfg, const DF
             output,
             "{\"id\":%u,\"source_id\":%u,\"target_id\":%u,"
             "\"kind\":\"CONTROL_FLOW\",\"edge_type\":\"%s\","
-            "\"certainty\":\"%u\",\"trigger_id\":%" PRIu64 ","
+            "\"certainty\":\"%s\",\"trigger_id\":%" PRIu64 ","
             "\"is_back_edge\":%s}",
             edge->id,
             edge->source,
             edge->target,
             cfg_edge_type_name(edge->type),
-            edge->certainty,
+            cfg_certainty_name(edge->certainty),
             edge->trigger_id,
             edge->is_back_edge ? "true" : "false"
         );
@@ -527,7 +536,7 @@ static void write_dfg_graph(FILE* output, const IR* ir, const DFG* dfg) {
         fprintf(
             output,
             "{\"id\":%u,\"source_id\":%u,\"target_id\":%u,"
-            "\"kind\":\"%s\",\"certainty\":\"%u\","
+            "\"kind\":\"%s\",\"certainty\":\"%s\","
             "\"variable_id\":%" PRIu64 ",\"memory_location_id\":%u,"
             "\"has_operand_index\":%s,\"operand_index\":%u,"
             "\"is_callee_target\":%s}",
@@ -535,7 +544,7 @@ static void write_dfg_graph(FILE* output, const IR* ir, const DFG* dfg) {
             arc->source,
             arc->target,
             arc->kind == DFG_EDGE_MEMORY_DEP ? "MEMORY_DEPENDENCY" : "DATA_DEPENDENCY",
-            arc->certainty,
+            dfg_certainty_name(arc->certainty),
             arc->variable_id,
             arc->mem_loc_id,
             arc->has_operand_index ? "true" : "false",

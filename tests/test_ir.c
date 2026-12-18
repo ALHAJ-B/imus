@@ -437,6 +437,66 @@ int main(void) {
     assert(ir_get_entity(call_ir, c5)->definition_id == IR_INVALID_ID);
     assert(ir_get_entity(call_ir, b_entry)->relations.count == 3);
 
+    /*
+     * Priority-2 same-TU declaration blocking regression:
+     * 1. An unresolved same-TU `static` forward declaration must NOT fall through to an
+     *    external definition of the same name in another TU.
+     * 2. A same-TU `extern` prototype whose signature conflicts with another TU's definition
+     *    must stay unresolved rather than bypassing signature checking via Priority 3.
+     */
+    TypeTable* call_types = ir_get_type_table(call_ir);
+    TypeID ct_int = type_table_intern_builtin(call_types, BUILTIN_INT);
+    TypeID ct_dbl = type_table_intern_builtin(call_types, BUILTIN_DOUBLE);
+    TypeID ct_fn_int = type_table_intern_function(call_types, ct_int, &ct_int, 1);
+    TypeID ct_fn_dbl = type_table_intern_function(call_types, ct_dbl, &ct_dbl, 1);
+
+    EntityID a_shadow_def = ir_add_entity(call_ir, IR_TYPE_FUNCTION_DEF, "shadow_fn", IR_INVALID_ID, cr_a2, IR_PROV_CLANG, IR_STATUS_VALID);
+    assert(ir_set_entity_linkage(call_ir, a_shadow_def, IR_LINKAGE_EXTERNAL) == 0);
+    assert(tu_table_add_entity(call_tus, ctu_a, a_shadow_def) == 0);
+
+    EntityID b_shadow_static_decl = ir_add_entity(call_ir, IR_TYPE_FUNCTION_DECL, "shadow_fn", IR_INVALID_ID, cr_b1, IR_PROV_CLANG, IR_STATUS_VALID);
+    assert(ir_set_entity_linkage(call_ir, b_shadow_static_decl, IR_LINKAGE_INTERNAL) == 0);
+    assert(tu_table_add_entity(call_tus, ctu_b, b_shadow_static_decl) == 0);
+
+    EntityID a_mismatch_def = ir_add_entity(call_ir, IR_TYPE_FUNCTION_DEF, "mismatch_fn", IR_INVALID_ID, cr_a2, IR_PROV_CLANG, IR_STATUS_VALID);
+    assert(ir_set_entity_linkage(call_ir, a_mismatch_def, IR_LINKAGE_EXTERNAL) == 0);
+    assert(ir_set_entity_type_id(call_ir, a_mismatch_def, ct_fn_dbl) == 0);
+    assert(tu_table_add_entity(call_tus, ctu_a, a_mismatch_def) == 0);
+
+    EntityID b_mismatch_decl = ir_add_entity(call_ir, IR_TYPE_FUNCTION_DECL, "mismatch_fn", IR_INVALID_ID, cr_b1, IR_PROV_CLANG, IR_STATUS_VALID);
+    assert(ir_set_entity_linkage(call_ir, b_mismatch_decl, IR_LINKAGE_EXTERNAL) == 0);
+    assert(ir_set_entity_type_id(call_ir, b_mismatch_decl, ct_fn_int) == 0);
+    assert(tu_table_add_entity(call_tus, ctu_b, b_mismatch_decl) == 0);
+
+    EntityID c_shadow = ir_add_entity(call_ir, IR_TYPE_CALL_EXPR, "shadow_fn", b_entry, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID);
+    EntityID r_shadow = ir_add_entity(call_ir, IR_TYPE_REFERENCE_EXPR, "shadow_fn", b_entry, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID);
+    EntityID c_mismatch = ir_add_entity(call_ir, IR_TYPE_CALL_EXPR, "mismatch_fn", b_entry, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID);
+
+    assert(ir_reconcile_symbols_ex(call_ir, call_tus, &strict_cfg) == 2);
+    assert(ir_get_entity(call_ir, b_shadow_static_decl)->definition_id == IR_INVALID_ID);
+    assert(ir_get_entity(call_ir, b_mismatch_decl)->definition_id == IR_INVALID_ID);
+    assert(ir_resolve_calls(call_ir, call_tus) == 0);
+    assert(ir_resolve_references(call_ir, call_tus) == 1); /* r_shadow resolves to b_shadow_static_decl */
+    assert(ir_get_entity(call_ir, c_shadow)->definition_id == IR_INVALID_ID);
+    assert(ir_get_entity(call_ir, r_shadow)->definition_id == b_shadow_static_decl);
+    assert(ir_get_entity(call_ir, c_mismatch)->definition_id == IR_INVALID_ID);
+
+    /* Tree invariant regressions: invalid/cycle reparenting & child detachment on parent removal */
+    assert(ir_add_entity(call_ir, IR_TYPE_VARIABLE, "bad_parent_var", 9999, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID) == IR_INVALID_ID);
+    assert(ir_set_parent(call_ir, c1, 9999) == -1);
+    assert(ir_get_entity(call_ir, c1)->parent_id == b_entry); /* Unchanged on failure */
+    assert(ir_set_parent(call_ir, b_entry, b_entry) == -1);   /* Rejects self-cycle */
+    assert(ir_set_parent(call_ir, b_entry, c1) == -1);        /* Rejects descendant cycle */
+
+    EntityID tmp_parent = ir_add_entity(call_ir, IR_TYPE_COMPOUND_STMT, NULL, IR_INVALID_ID, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID);
+    EntityID tmp_child1 = ir_add_entity(call_ir, IR_TYPE_VARIABLE, "ch1", tmp_parent, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID);
+    EntityID tmp_child2 = ir_add_entity(call_ir, IR_TYPE_VARIABLE, "ch2", tmp_parent, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID);
+    assert(ir_remove_entity(call_ir, tmp_parent) == 0);
+    assert(ir_get_entity(call_ir, tmp_child1)->parent_id == IR_INVALID_ID);
+    assert(ir_get_entity(call_ir, tmp_child1)->next_sibling == IR_INVALID_ID);
+    assert(ir_get_entity(call_ir, tmp_child2)->parent_id == IR_INVALID_ID);
+    assert(ir_add_entity(call_ir, IR_TYPE_VARIABLE, "under_tombstone", tmp_parent, cr_b2, IR_PROV_CLANG, IR_STATUS_VALID) == IR_INVALID_ID);
+
     tu_table_destroy(call_tus);
     ir_destroy(call_ir);
 

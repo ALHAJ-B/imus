@@ -321,9 +321,16 @@ static void test_ir_tu_reconciliation_architecture(void) {
     assert(symbol_registry_add_entity(&registry, e_helper_tu2, sym_helper_2) == 0);
     /* Enforces 1 EntityID -> at most 1 SymbolID */
     assert(symbol_registry_add_entity(&registry, e_helper_tu1, sym_helper_2) == -1);
+    SymbolID found_sym = SYMBOL_INVALID_ID;
+    assert(symbol_registry_find_symbol(&registry, e_add_def, &found_sym) == 0 && found_sym == sym_add);
+    assert(symbol_registry_find_symbol(&registry, e_add_decl, &found_sym) == 0 && found_sym == sym_add);
+    assert(symbol_registry_find_symbol(&registry, e_helper_tu1, &found_sym) == 0 && found_sym == sym_helper_1);
+    assert(symbol_registry_find_symbol(&registry, e_helper_tu2, &found_sym) == 0 && found_sym == sym_helper_2);
+    assert(symbol_registry_find_symbol(&registry, IR_INVALID_ID, &found_sym) == -1 && found_sym == SYMBOL_INVALID_ID);
 
     /* Case 4: Untracked standalone header entity yields TU_INVALID_ID and keeps *_UNKNOWN intact */
     EntityID e_orphan_decl = ir_add_entity(ir, IR_TYPE_FUNCTION_DECL, "mystery_fn", IR_INVALID_ID, r_add_decl, IR_PROV_TREE_SITTER, IR_STATUS_VALID);
+    assert(symbol_registry_find_symbol(&registry, e_orphan_decl, &found_sym) == -1 && found_sym == SYMBOL_INVALID_ID);
     size_t orphan_tu_count = 99;
     assert(tu_table_get_entity_units(tus, e_orphan_decl, &orphan_tu_count) == NULL);
     assert(orphan_tu_count == 0);
@@ -336,7 +343,7 @@ static void test_ir_tu_reconciliation_architecture(void) {
     assert(orphan_cand.unit_id == TU_INVALID_ID);
     assert(ir_get_entity_const(ir, orphan_cand.entity_id)->linkage == IR_LINKAGE_UNKNOWN);
 
-    symbol_regsitry_destroy(&registry);
+    symbol_registry_destroy(&registry);
     tu_table_destroy(tus);
     ir_destroy(ir);
 }

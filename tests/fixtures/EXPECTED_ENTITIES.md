@@ -3,7 +3,7 @@
 This document defines the ground-truth contract for Week 1 structural extraction. Both the **Tree-sitter** and **Clang** frontends must extract these exact structural entities into the common IR, establishing parity across parsers before any downstream graph or behavioral analysis begins.
 
 > [!NOTE]
-> **Scope Boundary:** These fixtures test **structural extraction** (translation units, declarations, definitions, composite types, fields, parameters, variables, and high-level control blocks). They deliberately do not evaluate fine-grained sub-expressions (arithmetic operators, literal values) in this milestone.
+> **Scope Note:** Originally written for Week 1 structural extraction, both frontends now also extract statement blocks (`IR_TYPE_COMPOUND_STMT`), specific loop/branch/jump kinds (`IR_TYPE_FOR_STMT`, `IR_TYPE_WHILE_STMT`, `IR_TYPE_DO_WHILE_STMT`, `IR_TYPE_SWITCH_STMT`, `IR_TYPE_CASE_STMT`, `IR_TYPE_DEFAULT_STMT`, `IR_TYPE_BREAK_STMT`, `IR_TYPE_CONTINUE_STMT`, `IR_TYPE_GOTO_STMT`, `IR_TYPE_LABEL_STMT`, `IR_TYPE_RETURN_STMT`), and recursive expression subtrees (`IR_TYPE_BINARY_EXPR`, `IR_TYPE_UNARY_EXPR`, `IR_TYPE_ASSIGNMENT_EXPR`, `IR_TYPE_CALL_EXPR`, `IR_TYPE_REFERENCE_EXPR`, `IR_TYPE_MEMBER_EXPR`, `IR_TYPE_INDEX_EXPR`, `IR_TYPE_CAST_EXPR`, `IR_TYPE_CONDITIONAL_EXPR`, `IR_TYPE_SIZEOF_EXPR`, `IR_TYPE_LITERAL`) with `IRChildRole` tags for CFG/DFG construction. The tables below list the core top-level and structural entities for the initial three fixtures.
 
 ---
 
@@ -121,7 +121,8 @@ int classify_and_accumulate(int *values, int length, int threshold) {
 | `length` | `IR_TYPE_PARAMETER` | `classify_and_accumulate` | Integer parameter |
 | `threshold` | `IR_TYPE_PARAMETER` | `classify_and_accumulate` | Integer parameter |
 | `total` | `IR_TYPE_VARIABLE` | `classify_and_accumulate` | Function-scoped accumulator |
-| `NULL` (or `"for"`) | `IR_TYPE_LOOP_STMT` | `classify_and_accumulate` | Loop construct |
-| `i` | `IR_TYPE_VARIABLE` | `IR_TYPE_LOOP_STMT` | Loop induction variable |
-| `current` | `IR_TYPE_VARIABLE` | `IR_TYPE_LOOP_STMT` | Body-scoped local variable |
-| `NULL` (or `"if"`) | `IR_TYPE_IF_STMT` | `IR_TYPE_LOOP_STMT` | Conditional branch construct |
+| `<anonymous>` | `IR_TYPE_FOR_STMT` | `classify_and_accumulate` | `for` loop construct (replaced early `IR_TYPE_LOOP_STMT`) |
+| `i` | `IR_TYPE_VARIABLE` | `IR_TYPE_FOR_STMT` (`IR_ROLE_FOR_INIT`) | Loop induction variable |
+| `<anonymous>` | `IR_TYPE_COMPOUND_STMT` | `IR_TYPE_FOR_STMT` (`IR_ROLE_BODY`) | Loop body block |
+| `current` | `IR_TYPE_VARIABLE` | `IR_TYPE_COMPOUND_STMT` | Body-scoped local variable |
+| `<anonymous>` | `IR_TYPE_IF_STMT` | `IR_TYPE_COMPOUND_STMT` | Conditional branch construct |

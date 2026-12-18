@@ -126,7 +126,7 @@ int symbol_registry_create(SymbolRegistry* registry, SymbolID* out_id) {
     return 0;
 }
 
-void symbol_regsitry_destroy(SymbolRegistry* registry) {
+void symbol_registry_destroy(SymbolRegistry* registry) {
     if (registry == NULL) {
         return;
     }
@@ -140,21 +140,24 @@ void symbol_regsitry_destroy(SymbolRegistry* registry) {
     memset(registry, 0, sizeof(*registry));
 }
 
-int symbol_registry_add_entity(const SymbolRegistry* registry, EntityID entity_id, SymbolID symbol_id) {
+void symbol_regsitry_destroy(SymbolRegistry* registry) {
+    symbol_registry_destroy(registry);
+}
+
+int symbol_registry_add_entity(SymbolRegistry* registry, EntityID entity_id, SymbolID symbol_id) {
     if (registry == NULL || entity_id == IR_INVALID_ID || symbol_id == SYMBOL_INVALID_ID) {
         return -1;
     }
 
-    SymbolRegistry* reg = (SymbolRegistry*)registry;
-    SymbolEntry* entry = find_symbol_entry(reg, symbol_id);
+    SymbolEntry* entry = find_symbol_entry(registry, symbol_id);
     if (entry == NULL) {
         return -1;
     }
 
     /* Enforce one-to-many (Symbol -> Entities) and prevent an entity from belonging to multiple symbols. */
-    for (size_t i = 0; i < reg->entity_map_count; i++) {
-        if (reg->entity_map[i].entity_id == entity_id) {
-            return reg->entity_map[i].symbol_id == symbol_id ? 0 : -1;
+    for (size_t i = 0; i < registry->entity_map_count; i++) {
+        if (registry->entity_map[i].entity_id == entity_id) {
+            return registry->entity_map[i].symbol_id == symbol_id ? 0 : -1;
         }
     }
 
@@ -162,12 +165,12 @@ int symbol_registry_add_entity(const SymbolRegistry* registry, EntityID entity_i
         return -1;
     }
 
-    if (ensure_entity_map_capacity(reg) != 0) {
+    if (ensure_entity_map_capacity(registry) != 0) {
         return -1;
     }
 
     entry->entities[entry->entity_count++] = entity_id;
-    reg->entity_map[reg->entity_map_count++] = (EntitySymbolMapping){
+    registry->entity_map[registry->entity_map_count++] = (EntitySymbolMapping){
         .entity_id = entity_id,
         .symbol_id = symbol_id
     };
@@ -183,6 +186,26 @@ int symbol_registry_lookup_entity(const SymbolRegistry* registry, EntityID entit
     for (size_t i = 0; i < registry->entity_map_count; i++) {
         if (registry->entity_map[i].entity_id == entity_id &&
             registry->entity_map[i].symbol_id == symbol_id) {
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+int symbol_registry_find_symbol(const SymbolRegistry* registry, EntityID entity_id, SymbolID* out_symbol_id) {
+    if (out_symbol_id != NULL) {
+        *out_symbol_id = SYMBOL_INVALID_ID;
+    }
+    if (registry == NULL || entity_id == IR_INVALID_ID) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < registry->entity_map_count; i++) {
+        if (registry->entity_map[i].entity_id == entity_id) {
+            if (out_symbol_id != NULL) {
+                *out_symbol_id = registry->entity_map[i].symbol_id;
+            }
             return 0;
         }
     }

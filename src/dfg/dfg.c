@@ -160,6 +160,25 @@ static void loc_set_merge(LocTargetSet* dst, const LocTargetSet* src, MemoryLoca
     }
 }
 
+static bool loc_set_equals(const LocTargetSet* a, const LocTargetSet* b) {
+    if (a->has_unknown != b->has_unknown || a->count != b->count) {
+        return false;
+    }
+    for (size_t i = 0; i < a->count; i++) {
+        bool found = false;
+        for (size_t j = 0; j < b->count; j++) {
+            if (a->ids[i] == b->ids[j]) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void dfg_free_node_contents(DFGNode* node) {
     if (node == NULL) {
         return;
@@ -1560,16 +1579,20 @@ static OperandSource eval_expr_source(DFGBuilderCtx* ctx, EntityID expr_id, Basi
 
                     if (is_postfix) {
                         if (prev_local_def != DFG_NODE_INVALID_ID) {
-                            return make_node_source(prev_local_def, NULL);
+                            return make_node_source(prev_local_def, &ctx->vars[lv.var_index].current_pts);
                         }
                         OperandSource pre_entry_src;
                         memset(&pre_entry_src, 0, sizeof(pre_entry_src));
                         pre_entry_src.is_direct_var = true;
                         pre_entry_src.force_block_entry_def = true;
                         pre_entry_src.var_index = lv.var_index;
+                        pre_entry_src.eval.pts = ctx->vars[lv.var_index].current_pts;
                         return pre_entry_src;
                     }
-                    return make_node_source(assign_n, NULL);
+                    if (assign_n != DFG_NODE_INVALID_ID) {
+                        ctx->node_pts[assign_n - 1] = ctx->vars[lv.var_index].current_pts;
+                    }
+                    return make_node_source(assign_n, &ctx->vars[lv.var_index].current_pts);
                 }
 
                 MemoryLocationID primary_loc = lv.mem_targets.count == 1
@@ -1742,6 +1765,11 @@ static OperandSource eval_expr_source(DFGBuilderCtx* ctx, EntityID expr_id, Basi
                     old_lhs.is_direct_var = true;
                     old_lhs.var_index = lv.var_index;
 
+                    LocTargetSet compound_pts;
+                    loc_set_clear(&compound_pts);
+                    loc_set_merge(&compound_pts, &ctx->vars[lv.var_index].current_pts, unk_id);
+                    loc_set_merge(&compound_pts, &rhs_src.eval.pts, unk_id);
+
                     DFGNodeID bin_n = dfg_add_node(
                         ctx,
                         DFG_OP_BINARY,
@@ -1753,7 +1781,10 @@ static OperandSource eval_expr_source(DFGBuilderCtx* ctx, EntityID expr_id, Basi
                     );
                     (void)attach_operand_to_consumer(ctx, &old_lhs, bin_n, true, 0, false, bb_id);
                     (void)attach_operand_to_consumer(ctx, &rhs_src, bin_n, true, 1, false, bb_id);
-                    val_to_assign = make_node_source(bin_n, NULL);
+                    if (bin_n != DFG_NODE_INVALID_ID) {
+                        ctx->node_pts[bin_n - 1] = compound_pts;
+                    }
+                    val_to_assign = make_node_source(bin_n, &compound_pts);
                 }
 
                 DFGNodeID assign_n = dfg_add_node(
@@ -2596,6 +2627,480 @@ static int wire_memory_dependencies(DFGBuilderCtx* ctx) {
  * ============================================================================
  */
 
+/*
+ * ============================================================================
+ * CFG-Wide Points-To Fixed-Point Pre-Pass for Direct Pointer Variables
+ * ============================================================================
+ * Computes conservative per-block entry points-to sets across branches and loops
+ * before lowering indirect `*p` / `p->f` / `p[i]` memory operations.
+ */
+
+typedef struct {
+    bool may_be_uninit;
+    LocTargetSet pts;
+} PtrFlowState;
+
+static LocTargetSet effective_ptr_var_pts(const PtrFlowState* st, MemoryLocationID unk_id) {
+    LocTargetSet res = st->pts;
+    if (st->may_be_uninit && res.count > 0) {
+        loc_set_add(&res, unk_id, unk_id);
+    }
+    return res;
+}
+
+static PtrFlowState preview_expr_pts(DFGBuilderCtx* ctx, EntityID expr_id, PtrFlowState* cur_vars);
+
+static LocTargetSet preview_lvalue_targets(
+    DFGBuilderCtx* ctx,
+    EntityID expr_id,
+    PtrFlowState* cur_vars,
+    int* out_direct_var_idx
+) {
+    if (out_direct_var_idx != NULL) {
+        *out_direct_var_idx = -1;
+    }
+    LocTargetSet targets;
+    loc_set_clear(&targets);
+    MemoryLocationID unk_id = dfg_get_or_create_unknown_loc(ctx);
+    const IREntity* ent = ir_get_entity_const(ctx->ir, expr_id);
+    if (ent == NULL) {
+        loc_set_add(&targets, unk_id, unk_id);
+        return targets;
+    }
+
+    if (ent->type == IR_TYPE_REFERENCE_EXPR) {
+        EntityID target_id = dfg_resolve_reference(ctx->ir, expr_id);
+        int v_idx = find_tracked_var(ctx, target_id);
+        if (v_idx >= 0) {
+            if (!ctx->vars[v_idx].is_memory_tracked) {
+                if (out_direct_var_idx != NULL) {
+                    *out_direct_var_idx = v_idx;
+                }
+                return targets;
+            }
+            loc_set_add(&targets, ctx->vars[v_idx].stack_or_global_loc, unk_id);
+            return targets;
+        }
+        loc_set_add(&targets, unk_id, unk_id);
+        return targets;
+    }
+
+    if (ent->type == IR_TYPE_UNARY_EXPR && ent->name != NULL && strcmp(ent->name, "*") == 0) {
+        EntityID ptr_child = ir_get_first_child(ctx->ir, expr_id);
+        PtrFlowState ptr_st = preview_expr_pts(ctx, ptr_child, cur_vars);
+        targets = effective_ptr_var_pts(&ptr_st, unk_id);
+        if (targets.count == 0) {
+            loc_set_add(&targets, unk_id, unk_id);
+        }
+        return targets;
+    }
+
+    if (ent->type == IR_TYPE_MEMBER_EXPR) {
+        EntityID base_child = ir_get_first_child(ctx->ir, expr_id);
+        const IREntity* bc = ir_get_entity_const(ctx->ir, base_child);
+        bool is_union = bc != NULL && type_is_union_or_ptr_to_union(ctx->ir, bc->type_id);
+        LocTargetSet base_pts;
+        loc_set_clear(&base_pts);
+
+        if (bc != NULL && bc->role == IR_ROLE_DEREF_BASE) {
+            PtrFlowState ptr_st = preview_expr_pts(ctx, base_child, cur_vars);
+            base_pts = effective_ptr_var_pts(&ptr_st, unk_id);
+        } else {
+            base_pts = preview_lvalue_targets(ctx, base_child, cur_vars, NULL);
+        }
+
+        if (base_pts.count == 0 || base_pts.has_unknown) {
+            loc_set_add(&targets, unk_id, unk_id);
+        }
+        for (size_t i = 0; i < base_pts.count; i++) {
+            if (base_pts.ids[i] == unk_id) continue;
+            MemoryLocationID floc = dfg_intern_location(
+                ctx,
+                MEM_LOC_FIELD,
+                IR_INVALID_ID,
+                base_pts.ids[i],
+                ent->name,
+                is_union,
+                false,
+                0
+            );
+            loc_set_add(&targets, floc, unk_id);
+        }
+        if (targets.count == 0) {
+            loc_set_add(&targets, unk_id, unk_id);
+        }
+        return targets;
+    }
+
+    if (ent->type == IR_TYPE_INDEX_EXPR) {
+        EntityID lhs = find_child_by_role(ctx->ir, expr_id, IR_ROLE_LHS);
+        EntityID rhs = find_child_by_role(ctx->ir, expr_id, IR_ROLE_RHS);
+        int64_t cidx = 0;
+        bool has_cidx = parse_int64_literal(ctx->ir, rhs, &cidx);
+        (void)preview_expr_pts(ctx, rhs, cur_vars);
+
+        const IREntity* lhs_ent = ir_get_entity_const(ctx->ir, lhs);
+        LocTargetSet base_locs;
+        loc_set_clear(&base_locs);
+        if (lhs_ent != NULL && type_is_pointer(ctx->ir, lhs_ent->type_id)) {
+            PtrFlowState base_st = preview_expr_pts(ctx, lhs, cur_vars);
+            base_locs = effective_ptr_var_pts(&base_st, unk_id);
+        } else {
+            base_locs = preview_lvalue_targets(ctx, lhs, cur_vars, NULL);
+        }
+
+        if (base_locs.has_unknown) {
+            loc_set_add(&targets, unk_id, unk_id);
+        }
+        for (size_t i = 0; i < base_locs.count; i++) {
+            if (base_locs.ids[i] == unk_id) {
+                loc_set_add(&targets, unk_id, unk_id);
+                continue;
+            }
+            MemoryLocationID eloc = dfg_intern_location(
+                ctx,
+                MEM_LOC_ELEMENT,
+                IR_INVALID_ID,
+                base_locs.ids[i],
+                NULL,
+                false,
+                has_cidx,
+                cidx
+            );
+            loc_set_add(&targets, eloc, unk_id);
+        }
+        if (targets.count == 0) {
+            loc_set_add(&targets, unk_id, unk_id);
+        }
+        return targets;
+    }
+
+    loc_set_add(&targets, unk_id, unk_id);
+    return targets;
+}
+
+static PtrFlowState preview_expr_pts(DFGBuilderCtx* ctx, EntityID expr_id, PtrFlowState* cur_vars) {
+    PtrFlowState out;
+    memset(&out, 0, sizeof(out));
+    if (expr_id == IR_INVALID_ID || ctx->oom_error) {
+        return out;
+    }
+    const IREntity* ent = ir_get_entity_const(ctx->ir, expr_id);
+    if (ent == NULL) {
+        return out;
+    }
+    MemoryLocationID unk_id = dfg_get_or_create_unknown_loc(ctx);
+
+    switch (ent->type) {
+        case IR_TYPE_REFERENCE_EXPR: {
+            EntityID target_id = dfg_resolve_reference(ctx->ir, expr_id);
+            int v_idx = find_tracked_var(ctx, target_id);
+            if (v_idx >= 0 && !ctx->vars[v_idx].is_memory_tracked) {
+                return cur_vars[v_idx];
+            }
+            return out;
+        }
+
+        case IR_TYPE_BINARY_EXPR: {
+            EntityID lhs_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_LHS);
+            EntityID rhs_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_RHS);
+            PtrFlowState l_st = preview_expr_pts(ctx, lhs_id, cur_vars);
+            PtrFlowState r_st = preview_expr_pts(ctx, rhs_id, cur_vars);
+            loc_set_merge(&out.pts, &l_st.pts, unk_id);
+            loc_set_merge(&out.pts, &r_st.pts, unk_id);
+            if (l_st.pts.count > 0 && r_st.pts.count == 0) {
+                out.may_be_uninit = l_st.may_be_uninit;
+            } else if (r_st.pts.count > 0 && l_st.pts.count == 0) {
+                out.may_be_uninit = r_st.may_be_uninit;
+            } else if (out.pts.count > 0) {
+                out.may_be_uninit = l_st.may_be_uninit || r_st.may_be_uninit;
+            }
+            return out;
+        }
+
+        case IR_TYPE_UNARY_EXPR: {
+            EntityID op_child = ir_get_first_child(ctx->ir, expr_id);
+            if (ent->name != NULL && strcmp(ent->name, "&") == 0) {
+                const IREntity* child_e = ir_get_entity_const(ctx->ir, op_child);
+                if (child_e != NULL && child_e->type == IR_TYPE_REFERENCE_EXPR) {
+                    EntityID ref_t = dfg_resolve_reference(ctx->ir, op_child);
+                    const IREntity* te = ir_get_entity_const(ctx->ir, ref_t);
+                    if (te != NULL &&
+                        (te->type == IR_TYPE_FUNCTION_DEF || te->type == IR_TYPE_FUNCTION_DECL)) {
+                        return out;
+                    }
+                }
+                out.pts = preview_lvalue_targets(ctx, op_child, cur_vars, NULL);
+                out.may_be_uninit = false;
+                return out;
+            }
+            if (ent->name != NULL &&
+                (strcmp(ent->name, "++") == 0 || strcmp(ent->name, "--") == 0)) {
+                int v_idx = -1;
+                (void)preview_lvalue_targets(ctx, op_child, cur_vars, &v_idx);
+                if (v_idx >= 0) {
+                    return cur_vars[v_idx];
+                }
+                return out;
+            }
+            (void)preview_expr_pts(ctx, op_child, cur_vars);
+            return out;
+        }
+
+        case IR_TYPE_CAST_EXPR: {
+            EntityID val_child = ir_get_first_child(ctx->ir, expr_id);
+            return preview_expr_pts(ctx, val_child, cur_vars);
+        }
+
+        case IR_TYPE_CONDITIONAL_EXPR: {
+            EntityID c_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_CONDITION);
+            EntityID t_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_THEN);
+            EntityID e_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_ELSE);
+            (void)preview_expr_pts(ctx, c_id, cur_vars);
+            PtrFlowState t_st = preview_expr_pts(ctx, t_id, cur_vars);
+            PtrFlowState e_st = preview_expr_pts(ctx, e_id, cur_vars);
+            loc_set_merge(&out.pts, &t_st.pts, unk_id);
+            loc_set_merge(&out.pts, &e_st.pts, unk_id);
+            out.may_be_uninit = t_st.may_be_uninit || e_st.may_be_uninit;
+            return out;
+        }
+
+        case IR_TYPE_INIT_LIST_EXPR: {
+            for (EntityID c = ir_get_first_child(ctx->ir, expr_id);
+                 c != IR_INVALID_ID;
+                 c = ir_get_next_sibling(ctx->ir, c)) {
+                (void)preview_expr_pts(ctx, c, cur_vars);
+            }
+            return out;
+        }
+
+        case IR_TYPE_MEMBER_EXPR:
+        case IR_TYPE_INDEX_EXPR: {
+            (void)preview_lvalue_targets(ctx, expr_id, cur_vars, NULL);
+            return out;
+        }
+
+        case IR_TYPE_ASSIGNMENT_EXPR: {
+            EntityID lhs_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_LHS);
+            EntityID rhs_id = find_child_by_role(ctx->ir, expr_id, IR_ROLE_RHS);
+            bool is_compound = ent->name != NULL && strcmp(ent->name, "=") != 0;
+            PtrFlowState rhs_st = preview_expr_pts(ctx, rhs_id, cur_vars);
+            int v_idx = -1;
+            (void)preview_lvalue_targets(ctx, lhs_id, cur_vars, &v_idx);
+            if (v_idx >= 0) {
+                if (is_compound) {
+                    loc_set_merge(&cur_vars[v_idx].pts, &rhs_st.pts, unk_id);
+                } else {
+                    cur_vars[v_idx] = rhs_st;
+                }
+                return cur_vars[v_idx];
+            }
+            return rhs_st;
+        }
+
+        case IR_TYPE_CALL_EXPR: {
+            EntityID callee_child = find_child_by_role(ctx->ir, expr_id, IR_ROLE_CALLEE);
+            bool is_indirect_call = false;
+            if (callee_child != IR_INVALID_ID) {
+                const IREntity* ce = ir_get_entity_const(ctx->ir, callee_child);
+                if (ce != NULL && ce->type == IR_TYPE_REFERENCE_EXPR) {
+                    EntityID ct = dfg_resolve_reference(ctx->ir, callee_child);
+                    const IREntity* cte = ir_get_entity_const(ctx->ir, ct);
+                    if (cte != NULL &&
+                        (cte->type == IR_TYPE_VARIABLE ||
+                         cte->type == IR_TYPE_PARAMETER ||
+                         cte->type == IR_TYPE_GLOBAL_VARIABLE)) {
+                        is_indirect_call = true;
+                    }
+                } else if (ce != NULL) {
+                    is_indirect_call = true;
+                }
+            } else if (ent->name == NULL || ent->name[0] == '\0') {
+                is_indirect_call = true;
+            }
+
+            if (is_indirect_call && callee_child != IR_INVALID_ID) {
+                (void)preview_expr_pts(ctx, callee_child, cur_vars);
+            }
+            for (EntityID c = ir_get_first_child(ctx->ir, expr_id);
+                 c != IR_INVALID_ID;
+                 c = ir_get_next_sibling(ctx->ir, c)) {
+                const IREntity* ce = ir_get_entity_const(ctx->ir, c);
+                if (ce != NULL && ce->role == IR_ROLE_ARG) {
+                    (void)preview_expr_pts(ctx, c, cur_vars);
+                }
+            }
+
+            if (!is_indirect_call && is_heap_alloc_call_name(ent->name)) {
+                MemoryLocationID heap_loc = dfg_intern_location(
+                    ctx,
+                    MEM_LOC_HEAP,
+                    expr_id,
+                    MEM_LOC_INVALID_ID,
+                    NULL,
+                    false,
+                    false,
+                    0
+                );
+                loc_set_add(&out.pts, heap_loc, unk_id);
+            } else if (type_is_pointer(ctx->ir, ent->type_id)) {
+                loc_set_add(&out.pts, unk_id, unk_id);
+            }
+            return out;
+        }
+
+        default:
+            return out;
+    }
+}
+
+static void preview_stmt_pts(DFGBuilderCtx* ctx, EntityID stmt_id, PtrFlowState* cur_vars) {
+    const IREntity* ent = ir_get_entity_const(ctx->ir, stmt_id);
+    if (ent == NULL || ctx->oom_error) {
+        return;
+    }
+    switch (ent->type) {
+        case IR_TYPE_CASE_STMT:
+        case IR_TYPE_DEFAULT_STMT:
+        case IR_TYPE_LABEL_STMT:
+        case IR_TYPE_BREAK_STMT:
+        case IR_TYPE_CONTINUE_STMT:
+        case IR_TYPE_GOTO_STMT:
+            return;
+
+        case IR_TYPE_VARIABLE: {
+            EntityID init_expr = find_child_by_role(ctx->ir, stmt_id, IR_ROLE_INIT);
+            if (init_expr == IR_INVALID_ID) {
+                return;
+            }
+            PtrFlowState init_st = preview_expr_pts(ctx, init_expr, cur_vars);
+            int v_idx = find_tracked_var(ctx, stmt_id);
+            if (v_idx >= 0 && !ctx->vars[v_idx].is_memory_tracked) {
+                cur_vars[v_idx] = init_st;
+            }
+            return;
+        }
+
+        case IR_TYPE_RETURN_STMT: {
+            EntityID ret_expr = find_child_by_role(ctx->ir, stmt_id, IR_ROLE_RETURN_VALUE);
+            if (ret_expr != IR_INVALID_ID) {
+                (void)preview_expr_pts(ctx, ret_expr, cur_vars);
+            }
+            return;
+        }
+
+        default:
+            (void)preview_expr_pts(ctx, stmt_id, cur_vars);
+            return;
+    }
+}
+
+static LocTargetSet* compute_pointer_pts_fixpoint(DFGBuilderCtx* ctx) {
+    size_t B = ctx->cfg->block_count;
+    size_t V = ctx->var_count;
+    if (B == 0 || V == 0 || ctx->oom_error) {
+        return NULL;
+    }
+
+    LocTargetSet* block_in_pts = (LocTargetSet*)calloc(B * V, sizeof(LocTargetSet));
+    PtrFlowState* in_state = (PtrFlowState*)calloc(B * V, sizeof(PtrFlowState));
+    PtrFlowState* out_state = (PtrFlowState*)calloc(B * V, sizeof(PtrFlowState));
+    PtrFlowState* cur_vars = (PtrFlowState*)calloc(V, sizeof(PtrFlowState));
+    uint8_t* out_ready = (uint8_t*)calloc(B, sizeof(uint8_t));
+
+    if (!block_in_pts || !in_state || !out_state || !cur_vars || !out_ready) {
+        free(block_in_pts);
+        free(in_state);
+        free(out_state);
+        free(cur_vars);
+        free(out_ready);
+        ctx->oom_error = true;
+        return NULL;
+    }
+
+    MemoryLocationID unk_id = dfg_get_or_create_unknown_loc(ctx);
+    size_t entry_idx = (size_t)ctx->cfg->entry_block - 1;
+    out_ready[entry_idx] = 1;
+    for (size_t v = 0; v < V; v++) {
+        out_state[entry_idx * V + v].pts = ctx->vars[v].current_pts;
+        out_state[entry_idx * V + v].may_be_uninit = !ctx->vars[v].is_parameter;
+    }
+
+    bool changed = true;
+    while (changed && !ctx->oom_error) {
+        changed = false;
+        for (size_t b = 0; b < B; b++) {
+            const BasicBlock* bb = &ctx->cfg->blocks[b];
+            if (bb->id == ctx->cfg->entry_block || !bb->is_reachable) {
+                continue;
+            }
+
+            bool any_pred_ready = false;
+            memset(cur_vars, 0, V * sizeof(PtrFlowState));
+            for (size_t p = 0; p < bb->incoming_count; p++) {
+                BasicBlockID pred_id = cfg_block_get_predecessor(ctx->cfg, bb->id, p, NULL);
+                const BasicBlock* pred_bb = cfg_get_block(ctx->cfg, pred_id);
+                if (pred_bb == NULL || !pred_bb->is_reachable) {
+                    continue;
+                }
+                size_t pb = (size_t)pred_id - 1;
+                if (!out_ready[pb]) {
+                    continue;
+                }
+                any_pred_ready = true;
+                for (size_t v = 0; v < V; v++) {
+                    if (out_state[pb * V + v].may_be_uninit) {
+                        cur_vars[v].may_be_uninit = true;
+                    }
+                    loc_set_merge(&cur_vars[v].pts, &out_state[pb * V + v].pts, unk_id);
+                }
+            }
+
+            if (!any_pred_ready) {
+                continue;
+            }
+
+            for (size_t v = 0; v < V; v++) {
+                if (in_state[b * V + v].may_be_uninit != cur_vars[v].may_be_uninit ||
+                    !loc_set_equals(&in_state[b * V + v].pts, &cur_vars[v].pts)) {
+                    in_state[b * V + v] = cur_vars[v];
+                    changed = true;
+                }
+            }
+
+            if (bb->kind == BB_KIND_NORMAL) {
+                for (size_t s = 0; s < bb->statement_count && !ctx->oom_error; s++) {
+                    preview_stmt_pts(ctx, bb->statements[s], cur_vars);
+                }
+            }
+
+            if (!out_ready[b]) {
+                out_ready[b] = 1;
+                changed = true;
+            }
+            for (size_t v = 0; v < V; v++) {
+                if (out_state[b * V + v].may_be_uninit != cur_vars[v].may_be_uninit ||
+                    !loc_set_equals(&out_state[b * V + v].pts, &cur_vars[v].pts)) {
+                    out_state[b * V + v] = cur_vars[v];
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    for (size_t b = 0; b < B; b++) {
+        for (size_t v = 0; v < V; v++) {
+            block_in_pts[b * V + v] = effective_ptr_var_pts(&in_state[b * V + v], unk_id);
+        }
+    }
+
+    free(in_state);
+    free(out_state);
+    free(cur_vars);
+    free(out_ready);
+    return block_in_pts;
+}
+
 static void compute_cfg_rpo(
     const CFG* cfg,
     BasicBlockID bb_id,
@@ -2788,7 +3293,8 @@ static int dfg_populate_function(
         }
     }
 
-    /* 3. Walk basic blocks in Reverse Post-Order (RPO) so pointer summaries flow forward */
+    /* 3. Propagate per-block pointer points-to sets to a fixed point, then walk blocks in RPO */
+    LocTargetSet* block_in_pts = compute_pointer_pts_fixpoint(&ctx);
     uint8_t* visited = B > 0 ? (uint8_t*)calloc(B, sizeof(uint8_t)) : NULL;
     BasicBlockID* post_order = B > 0 ? (BasicBlockID*)calloc(B, sizeof(BasicBlockID)) : NULL;
     if (B > 0 && (!visited || !post_order)) {
@@ -2808,6 +3314,11 @@ static int dfg_populate_function(
             }
             if (V > 0) {
                 memset(ctx.active_block_defs, 0, V * sizeof(DFGNodeID));
+                if (block_in_pts != NULL) {
+                    for (size_t v = 0; v < V; v++) {
+                        ctx.vars[v].current_pts = block_in_pts[((size_t)bb_id - 1) * V + v];
+                    }
+                }
             }
             for (size_t s = 0; s < bb->statement_count && !ctx.oom_error; s++) {
                 lower_block_statement(&ctx, bb->statements[s], bb_id);
@@ -2824,6 +3335,9 @@ static int dfg_populate_function(
             if (bb->kind != BB_KIND_NORMAL) continue;
             if (V > 0) {
                 memset(ctx.active_block_defs, 0, V * sizeof(DFGNodeID));
+                for (size_t v = 0; v < V; v++) {
+                    loc_set_clear(&ctx.vars[v].current_pts);
+                }
             }
             for (size_t s = 0; s < bb->statement_count && !ctx.oom_error; s++) {
                 lower_block_statement(&ctx, bb->statements[s], bb->id);
@@ -2834,6 +3348,7 @@ static int dfg_populate_function(
         }
     }
 
+    free(block_in_pts);
     free(visited);
     free(post_order);
 
