@@ -26,11 +26,16 @@
 
 ### Reproduction Commands
 ```sh
-# 1. Generate IMUS self-analysis graphs (inside Alpine Lima VM with Clang + Tree-sitter)
-limactl shell kernal-dev -- sh -lc \
-  'cd /Users/lorokirito/workstation/code_review/ai-code-reviewer && make test_custom DIR=.'
+# 1. Run the portable multi-machine pipeline & visualization benchmark suite (macOS / Alpine / Linux)
+make test_benchmark DIR=.
+# Optional overrides:
+#   make test_benchmark DIR=../../scheduler BENCH_RUNS=5 BENCH_WARMUP=1 BENCH_OUT=build/sched_bench
 
-# 2. Serve the interactive graph explorer locally
+# 2. Generate IMUS self-analysis graphs inside the Alpine Lima VM (Clang + Tree-sitter)
+limactl shell kernal-dev -- sh -lc \
+  'cd /Users/lorokirito/workstation/code_review/ai-code-reviewer && make test_benchmark DIR=.'
+
+# 3. Serve the interactive graph explorer locally
 python3 -m http.server 8080
 # Open: http://localhost:8080/graph-ui/analysis.html?project=../build-lima/custom_graphs/clang/project.analysis.json
 # Select Graph -> "Repository Call Graph" (661 nodes · 2,924 edges)

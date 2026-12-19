@@ -87,7 +87,7 @@ CFG_LIB = $(BUILD_DIR)/libcfg.a
 DFG_LIB = $(BUILD_DIR)/libdfg.a
 EXPORT_LIB = $(BUILD_DIR)/libexport.a
 
-.PHONY: all clean test test_pdg test_cli test_clang test_treesitter test_ingestion test_all test_os_programs test_custom
+.PHONY: all clean test test_pdg test_cli test_clang test_treesitter test_ingestion test_all test_os_programs test_custom test_benchmark
 
 all: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
 
@@ -357,6 +357,12 @@ test_custom: $(BUILD_DIR)/tests/test_custom
 	for ex in $(EXCLUDE_DIRS); do \
 		set -- "$$@" "--exclude-dir=$$ex"; \
 	done; \
+	for exf in $(EXCLUDE_FILES); do \
+		set -- "$$@" "--exclude-file=$$exf"; \
+	done; \
+	if [ "$(HAS_TREESITTER)" = "0" ] && [ -f "$$TARGET_DIR/src/analysis/frontend_treesitter.c" ]; then \
+		set -- "$$@" "--exclude-file=frontend_treesitter.c"; \
+	fi; \
 	if [ -n "$(INCLUDES)" ]; then \
 		for inc in $(INCLUDES); do \
 			set -- "$$@" "$$inc"; \
@@ -381,6 +387,134 @@ test_custom: $(BUILD_DIR)/tests/test_custom
 	echo "Analysing project at: $$TARGET_DIR"; \
 	echo "Output directory:     $$OUT_DIR"; \
 	$(BUILD_DIR)/tests/test_custom "$$TARGET_DIR" "$$OUT_DIR" "$$@"
+
+# Dynamic Multi-Machine Performance & Scalability Benchmark Suite
+$(BUILD_DIR)/tests/test_benchmark: tests/test_benchmark.c \
+		experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c \
+		$(INGESTION_FRONTEND_OBJS) \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		$(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) $(INGESTION_FRONTEND_CFLAGS) -Iexperiments/pdg_proto \
+		tests/test_benchmark.c \
+		experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c \
+		$(INGESTION_FRONTEND_OBJS) \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		-L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu \
+		$(INGESTION_FRONTEND_LDFLAGS) -o $@
+
+ifeq ($(UNAME_S),Darwin)
+BENCH_WEBKIT_BIN = $(BUILD_DIR)/tests/bench_webkit_macos
+$(BENCH_WEBKIT_BIN): tests/bench_webkit_macos.m
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) -Wall -Wextra -fobjc-arc -O2 \
+		-framework Foundation -framework AppKit -framework WebKit -framework IOKit \
+		$< -o $@
+else
+BENCH_WEBKIT_BIN =
+endif
+
+EXCLUDE_FILES ?=
+BENCH_OUT ?= $(BUILD_DIR)/benchmarks
+BENCH_WARMUP ?= 1
+BENCH_RUNS ?= 3
+BENCH_FRONTEND ?= both
+BENCH_LEGACY ?= 0
+BENCH_VIZ ?= 1
+BENCH_BROWSER ?= 1
+BENCH_MAX_PDG_NODES ?= 800
+BENCH_MAX_PDG_EDGES ?= 3200
+
+test_benchmark: $(BUILD_DIR)/tests/test_benchmark $(BENCH_WEBKIT_BIN)
+	@set -e; \
+	RAW_DIR="$(DIR)"; \
+	OUT_DIR="$(BENCH_OUT)"; \
+	case "$$RAW_DIR" in \
+		"~") TARGET_DIR="$$HOME" ;; \
+		"~/"*) TARGET_DIR="$$HOME/$${RAW_DIR#\~/}" ;; \
+		*) TARGET_DIR="$$RAW_DIR" ;; \
+	esac; \
+	case "$$OUT_DIR" in \
+		"~") OUT_DIR="$$HOME" ;; \
+		"~/"*) OUT_DIR="$$HOME/$${OUT_DIR#\~/}" ;; \
+	esac; \
+	if [ ! -d "$$TARGET_DIR" ]; then \
+		MAC_HOME=$$(printf '%s\n' "$(CURDIR)" | awk -F/ '$$2 == "Users" && $$3 != "" { print "/Users/" $$3 }'); \
+		case "$$RAW_DIR" in \
+			"~/"*) \
+				if [ -n "$$MAC_HOME" ] && [ -d "$$MAC_HOME/$${RAW_DIR#\~/}" ]; then \
+					TARGET_DIR="$$MAC_HOME/$${RAW_DIR#\~/}"; \
+					echo "Resolved Lima/VM host path: $$TARGET_DIR"; \
+				fi ;; \
+		esac; \
+	fi; \
+	if [ ! -d "$$TARGET_DIR" ]; then \
+		echo "Error: target directory '$$TARGET_DIR' (from DIR='$$RAW_DIR') does not exist." >&2; \
+		echo "  Current working directory: $$(pwd)" >&2; \
+		ls -1 .. 2>/dev/null | sed 's/^/    ..\//' >&2 || true; \
+		ls -1 ../.. 2>/dev/null | sed 's/^/    ..\/..\//' >&2 || true; \
+		exit 1; \
+	fi; \
+	if [ "$$TARGET_DIR" != "/" ]; then \
+		TARGET_DIR="$${TARGET_DIR%/}"; \
+	fi; \
+	mkdir -p "$$OUT_DIR"; \
+	set -- "--warmup=$(BENCH_WARMUP)" "--runs=$(BENCH_RUNS)" "--frontend=$(BENCH_FRONTEND)"; \
+	if [ "$(STRICT)" = "1" ]; then \
+		set -- "$$@" "--strict"; \
+	fi; \
+	if [ "$(BENCH_LEGACY)" = "1" ]; then \
+		set -- "$$@" "--include-legacy"; \
+	fi; \
+	for ex in $(EXCLUDE_DIRS); do \
+		set -- "$$@" "--exclude-dir=$$ex"; \
+	done; \
+	for exf in $(EXCLUDE_FILES); do \
+		set -- "$$@" "--exclude-file=$$exf"; \
+	done; \
+	if [ "$(HAS_TREESITTER)" = "0" ] && [ -f "$$TARGET_DIR/src/analysis/frontend_treesitter.c" ]; then \
+		set -- "$$@" "--exclude-file=frontend_treesitter.c"; \
+	fi; \
+	if [ -n "$(INCLUDES)" ]; then \
+		for inc in $(INCLUDES); do \
+			set -- "$$@" "$$inc"; \
+		done; \
+	else \
+		OLD_IFS="$$IFS"; \
+		IFS="$$(printf '\nx')"; IFS="$${IFS%x}"; \
+		for dir in $$(find "$$TARGET_DIR" \
+			\( ! -path "$$TARGET_DIR" \( \
+				-name '.*' -o -name 'build' -o -name 'build-*' -o -name 'CMakeFiles' \
+				-o -name 'cmake-build-*' -o -name '*.dSYM' -o -name 'tests' \
+				-o -name 'experiments' -o -name 'venv' -o -name 'node_modules' \
+				-o -name 'third_party' -o -name 'vendor' \
+			\) \) -prune -o -type d -print 2>/dev/null); do \
+			set -- "$$@" "-I$$dir"; \
+		done; \
+		IFS="$$OLD_IFS"; \
+	fi; \
+	for extra in $(HOST_EXTRA_INCLUDES) $(EXTRA_CFLAGS); do \
+		set -- "$$@" "$$extra"; \
+	done; \
+	$(BUILD_DIR)/tests/test_benchmark "$$TARGET_DIR" "$$OUT_DIR" "$$@"; \
+	if [ "$(BENCH_VIZ)" = "1" ]; then \
+		if command -v node >/dev/null 2>&1; then \
+			node tests/bench_visualization.js "$$OUT_DIR" "--max-pdg-nodes=$(BENCH_MAX_PDG_NODES)" "--max-pdg-edges=$(BENCH_MAX_PDG_EDGES)"; \
+		else \
+			echo "[skip] node not found; skipping ELK visualization layout benchmark."; \
+		fi; \
+	fi; \
+	if [ -n "$(BENCH_WEBKIT_BIN)" ] && [ "$(BENCH_BROWSER)" = "1" ]; then \
+		WEB_EXP="$$OUT_DIR/clang"; \
+		if [ ! -f "$$WEB_EXP/project.analysis.json" ] && [ -f "$$OUT_DIR/treesitter/project.analysis.json" ]; then \
+			WEB_EXP="$$OUT_DIR/treesitter"; \
+		fi; \
+		ELK_JS="$(BUILD_DIR)/elk.bundled.js"; \
+		if [ ! -f "$$ELK_JS" ] && command -v curl >/dev/null 2>&1; then \
+			curl -fsSL https://cdn.jsdelivr.net/npm/elkjs@0.9.3/lib/elk.bundled.js -o "$$ELK_JS" 2>/dev/null || true; \
+		fi; \
+		$(BENCH_WEBKIT_BIN) "$(CURDIR)" "$$WEB_EXP" "$$ELK_JS" "$$OUT_DIR/webkit_browser_benchmark.json"; \
+	fi
 
 ALL_DEPS := $(IR_OBJS:.o=.d) $(TU_OBJS:.o=.d) $(CFG_OBJS:.o=.d) $(DFG_OBJS:.o=.d) $(EXPORT_OBJS:.o=.d) \
 	$(BUILD_DIR)/analysis/frontend_clang.d \
