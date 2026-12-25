@@ -426,6 +426,10 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   ing_cfg.excluded_directory_names = (const char *const *)excl_list.items;
   ing_cfg.excluded_directory_count = excl_list.count;
 
+  if (!configuration->quiet) {
+    printf("[1/4] Discovering & ingesting source files...\n");
+    fflush(stdout);
+  }
   IRIngestionReport report = {0};
   int ing_rc = ir_ingest_directory_report(ir, configuration->directory, &ing_cfg, &report);
 
@@ -470,6 +474,10 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   size_t pdg_count = 0;
 
   if (level_num >= 2 && fn_count > 0) {
+    if (!configuration->quiet) {
+      printf("[2/4] Building CFGs & DFGs for %zu functions...\n", fn_count);
+      fflush(stdout);
+    }
     cfgs = cfg_table_create();
     dfgs = dfg_table_create();
     if (cfgs == NULL || dfgs == NULL) {
@@ -496,6 +504,10 @@ int run_analysis_pipeline(CLIConfig *configuration) {
     }
 
     if (level_num >= 3 && cfg_table_count(cfgs) > 0) {
+      if (!configuration->quiet) {
+        printf("[3/4] Building & validating PDGs for %zu functions...\n", cfg_table_count(cfgs));
+        fflush(stdout);
+      }
       all_pdgs = (PDG **)calloc(cfg_table_count(cfgs), sizeof(*all_pdgs));
       if (all_pdgs != NULL) {
         for (EntityID eid = 1; eid <= ir_entity_count(ir); eid++) {
@@ -521,6 +533,10 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   export_opts.symbols_reconciled = (is_complete && ing_cfg.auto_reconcile);
   export_opts.calls_resolved = (is_complete && ing_cfg.auto_resolve_calls);
 
+  if (!configuration->quiet) {
+    printf("[4/4] Exporting two-tier JSON to '%s'...\n", effective_out);
+    fflush(stdout);
+  }
   int exp_rc = analysis_export_directory(
     effective_out,
     ir,

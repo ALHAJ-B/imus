@@ -1078,6 +1078,46 @@ int analysis_write_project_index_json(
         pdg_avail ? "true" : "false"
     );
 
+    /* Pre-tally per-file TU status, symbol counts, and function counts in a single O(N) pass */
+    const char** file_status = NULL;
+    size_t* file_sym_counts = NULL;
+    size_t* file_fn_counts = NULL;
+    if (file_count > 0) {
+        file_status = (const char**)malloc((file_count + 1) * sizeof(const char*));
+        file_sym_counts = (size_t*)calloc(file_count + 1, sizeof(size_t));
+        file_fn_counts = (size_t*)calloc(file_count + 1, sizeof(size_t));
+        if (file_status == NULL || file_sym_counts == NULL || file_fn_counts == NULL) {
+            free((void*)file_status);
+            free(file_sym_counts);
+            free(file_fn_counts);
+            dir_tree_destroy(&dir_tree);
+            return -1;
+        }
+        for (FileID fid = 0; fid <= (FileID)file_count; fid++) {
+            file_status[fid] = "FAILED";
+        }
+        for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
+            const IREntity* e = ir_get_entity_const(ir, eid);
+            if (e == NULL) {
+                continue;
+            }
+            FileID fid = e->source_range.file_id;
+            if (fid == IR_INVALID_FILE_ID || fid > (FileID)file_count) {
+                continue;
+            }
+            if (e->type == IR_TYPE_TRANSLATION_UNIT) {
+                file_status[fid] = e->status == IR_STATUS_VALID ? "VALID"
+                    : e->status == IR_STATUS_PARTIAL ? "PARTIAL"
+                    : "FAILED";
+            } else if (is_project_symbol_entity(ir, e)) {
+                file_sym_counts[fid]++;
+                if (e->type == IR_TYPE_FUNCTION_DEF) {
+                    file_fn_counts[fid]++;
+                }
+            }
+        }
+    }
+
     /* Write files[] and populate directory tree */
     fputs("},\"files\":[", output);
     for (FileID fid = 1; fid <= (FileID)file_count; fid++) {
@@ -1087,27 +1127,14 @@ int analysis_write_project_index_json(
         compute_relative_path(raw_path, opts.project_root, rel_path, sizeof(rel_path));
         split_dir_and_base(rel_path, dir_path, sizeof(dir_path));
 
-        const char* status_str = "FAILED";
-        size_t sym_count = 0;
-        size_t fn_count = 0;
-        for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
-            const IREntity* e = ir_get_entity_const(ir, eid);
-            if (e == NULL || e->source_range.file_id != fid) {
-                continue;
-            }
-            if (e->type == IR_TYPE_TRANSLATION_UNIT) {
-                status_str = e->status == IR_STATUS_VALID ? "VALID"
-                    : e->status == IR_STATUS_PARTIAL ? "PARTIAL"
-                    : "FAILED";
-            } else if (is_project_symbol_entity(ir, e)) {
-                sym_count++;
-                if (e->type == IR_TYPE_FUNCTION_DEF) {
-                    fn_count++;
-                }
-            }
-        }
+        const char* status_str = file_status[fid];
+        size_t sym_count = file_sym_counts[fid];
+        size_t fn_count = file_fn_counts[fid];
 
         if (dir_tree_add_file(&dir_tree, dir_path, fid, fn_count) != 0) {
+            free((void*)file_status);
+            free(file_sym_counts);
+            free(file_fn_counts);
             dir_tree_destroy(&dir_tree);
             return -1;
         }
@@ -1142,6 +1169,9 @@ int analysis_write_project_index_json(
         }
         fputs("]}", output);
     }
+    free((void*)file_status);
+    free(file_sym_counts);
+    free(file_fn_counts);
 
     /* Write directories[] (Level-2 derived modules) */
     fputs("],\"directories\":[", output);
@@ -1436,74 +1466,181 @@ int analysis_write_project_index_json(
  * 2. Function Bundle Serializer (`functions/fn_<EntityID>.json`)
  * ============================================================================ */
 
-static bool entity_belongs_to_function(const IR* ir, EntityID entity_id, EntityID function_id) {
-    if (entity_id == function_id) {
-        return true;
-    }
-    size_t max_steps = ir_entity_count(ir);
-    EntityID cur = entity_id;
-    size_t steps = 0;
-    while (cur != IR_INVALID_ID && steps <= max_steps) {
-        const IREntity* e = ir_get_entity_const(ir, cur);
-        if (e == NULL) return false;
-        if (e->parent_id == function_id) return true;
-        cur = e->parent_id;
-        steps++;
-    }
-    return false;
+static int cmp_entity_id_asc(const void* a, const void* b) {
+    EntityID ea = *(const EntityID*)a;
+    EntityID eb = *(const EntityID*)b;
+    if (ea < eb) return -1;
+    if (ea > eb) return 1;
+    return 0;
 }
 
-static bool entity_referenced_in_graphs(
-    EntityID sym_id,
+static bool entity_id_list_push(EntityID** list, size_t* count, size_t* cap, EntityID id) {
+    if (id == IR_INVALID_ID) {
+        return true;
+    }
+    if (*count == *cap) {
+        size_t next_cap = (*cap == 0) ? 32 : (*cap * 2);
+        EntityID* next = (EntityID*)realloc(*list, next_cap * sizeof(EntityID));
+        if (next == NULL) {
+            return false;
+        }
+        *list = next;
+        *cap = next_cap;
+    }
+    (*list)[(*count)++] = id;
+    return true;
+}
+
+static bool is_graph_ref_bundle_symbol(const IR* ir, EntityID id) {
+    const IREntity* e = ir_get_entity_const(ir, id);
+    if (e == NULL || e->name == NULL || e->name[0] == '\0') {
+        return false;
+    }
+    switch (e->type) {
+        case IR_TYPE_FUNCTION_DEF:
+        case IR_TYPE_FUNCTION_DECL:
+        case IR_TYPE_GLOBAL_VARIABLE:
+        case IR_TYPE_ENUM_MEMBER:
+        case IR_TYPE_FIELD:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/*
+ * Collects the exact same sorted, deduplicated EntityIDs that a full
+ * 1..ir_entity_count(ir) scan with is_function_bundle_symbol() would produce,
+ * in O(function_subtree + graph_nodes) instead of O(N_entities * graph_nodes).
+ */
+static int collect_function_bundle_symbols(
+    const IR* ir,
+    EntityID function_id,
     const DFG* dfg,
-    const PDG* pdg
+    const PDG* pdg,
+    EntityID** out_ids,
+    size_t* out_count
 ) {
+    *out_ids = NULL;
+    *out_count = 0;
+
+    EntityID* ids = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+
+    /* 1. The function itself */
+    const IREntity* fn_e = ir_get_entity_const(ir, function_id);
+    if (fn_e != NULL && fn_e->name != NULL && fn_e->name[0] != '\0' &&
+        fn_e->type == IR_TYPE_FUNCTION_DEF) {
+        if (!entity_id_list_push(&ids, &count, &cap, function_id)) {
+            free(ids);
+            return -1;
+        }
+    }
+
+    /* 2. Local parameters and variables in function_id's LCRS subtree */
+    EntityID* stack = NULL;
+    size_t stack_len = 0;
+    size_t stack_cap = 0;
+    EntityID first_child = ir_get_first_child(ir, function_id);
+    if (first_child != IR_INVALID_ID) {
+        if (!entity_id_list_push(&stack, &stack_len, &stack_cap, first_child)) {
+            free(ids);
+            free(stack);
+            return -1;
+        }
+        while (stack_len > 0) {
+            EntityID cur = stack[--stack_len];
+            EntityID next_sib = ir_get_next_sibling(ir, cur);
+            if (next_sib != IR_INVALID_ID) {
+                if (!entity_id_list_push(&stack, &stack_len, &stack_cap, next_sib)) {
+                    free(ids);
+                    free(stack);
+                    return -1;
+                }
+            }
+            const IREntity* e = ir_get_entity_const(ir, cur);
+            if (e != NULL && e->name != NULL && e->name[0] != '\0' &&
+                (e->type == IR_TYPE_PARAMETER || e->type == IR_TYPE_VARIABLE)) {
+                if (!entity_id_list_push(&ids, &count, &cap, cur)) {
+                    free(ids);
+                    free(stack);
+                    return -1;
+                }
+            }
+            EntityID child = ir_get_first_child(ir, cur);
+            if (child != IR_INVALID_ID) {
+                if (!entity_id_list_push(&stack, &stack_len, &stack_cap, child)) {
+                    free(ids);
+                    free(stack);
+                    return -1;
+                }
+            }
+        }
+    }
+    free(stack);
+
+    /* 3. Non-local symbols referenced by this function's DFG or PDG */
     if (dfg != NULL) {
         for (size_t i = 0; i < dfg->node_count; i++) {
-            if (dfg->nodes[i].variable_id == sym_id || dfg->nodes[i].ir_entity_id == sym_id) {
-                return true;
+            EntityID vid = dfg->nodes[i].variable_id;
+            EntityID eid = dfg->nodes[i].ir_entity_id;
+            if (vid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, vid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, vid)) {
+                    free(ids);
+                    return -1;
+                }
+            }
+            if (eid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, eid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, eid)) {
+                    free(ids);
+                    return -1;
+                }
             }
         }
         for (size_t i = 0; i < dfg->location_count; i++) {
-            if (dfg->locations[i].base_entity_id == sym_id) {
-                return true;
+            EntityID bid = dfg->locations[i].base_entity_id;
+            if (bid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, bid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, bid)) {
+                    free(ids);
+                    return -1;
+                }
             }
         }
     }
     if (pdg != NULL) {
         for (size_t i = 0; i < pdg->node_count; i++) {
-            if (pdg->nodes[i].variable_id == sym_id || pdg->nodes[i].ir_entity_id == sym_id) {
-                return true;
+            EntityID vid = pdg->nodes[i].variable_id;
+            EntityID eid = pdg->nodes[i].ir_entity_id;
+            if (vid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, vid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, vid)) {
+                    free(ids);
+                    return -1;
+                }
+            }
+            if (eid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, eid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, eid)) {
+                    free(ids);
+                    return -1;
+                }
             }
         }
     }
-    return false;
-}
 
-static bool is_function_bundle_symbol(
-    const IR* ir,
-    const IREntity* entity,
-    EntityID function_id,
-    const DFG* dfg,
-    const PDG* pdg
-) {
-    if (entity == NULL || entity->name == NULL || entity->name[0] == '\0') {
-        return false;
+    if (count > 1) {
+        qsort(ids, count, sizeof(EntityID), cmp_entity_id_asc);
+        size_t unique = 1;
+        for (size_t i = 1; i < count; i++) {
+            if (ids[i] != ids[unique - 1]) {
+                ids[unique++] = ids[i];
+            }
+        }
+        count = unique;
     }
-    switch (entity->type) {
-        case IR_TYPE_PARAMETER:
-        case IR_TYPE_VARIABLE:
-            return entity_belongs_to_function(ir, entity->id, function_id);
-        case IR_TYPE_FUNCTION_DEF:
-            return entity->id == function_id || entity_referenced_in_graphs(entity->id, dfg, pdg);
-        case IR_TYPE_FUNCTION_DECL:
-        case IR_TYPE_GLOBAL_VARIABLE:
-        case IR_TYPE_ENUM_MEMBER:
-        case IR_TYPE_FIELD:
-            return entity_referenced_in_graphs(entity->id, dfg, pdg);
-        default:
-            return false;
-    }
+
+    *out_ids = ids;
+    *out_count = count;
+    return 0;
 }
 
 static SourceRange compute_cfg_block_range(const IR* ir, const BasicBlock* block) {
@@ -1935,15 +2072,17 @@ static int analysis_write_function_bundle_json_cached(
 
     /* Scoped symbols[] for this function */
     fputs("},\"symbols\":[", output);
-    bool first_sym = true;
-    size_t entity_count = ir_entity_count(ir);
-    for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
-        const IREntity* e = ir_get_entity_const(ir, eid);
-        if (!is_function_bundle_symbol(ir, e, function_id, dfg, pdg)) {
+    EntityID* sym_ids = NULL;
+    size_t sym_count = 0;
+    if (collect_function_bundle_symbols(ir, function_id, dfg, pdg, &sym_ids, &sym_count) != 0) {
+        return -1;
+    }
+    for (size_t si = 0; si < sym_count; si++) {
+        const IREntity* e = ir_get_entity_const(ir, sym_ids[si]);
+        if (e == NULL) {
             continue;
         }
-        if (!first_sym) fputc(',', output);
-        first_sym = false;
+        if (si != 0) fputc(',', output);
 
         char tbuf[256] = {0};
         if (e->type_id != TYPE_INVALID_ID) {
@@ -1964,6 +2103,7 @@ static int analysis_write_function_bundle_json_cached(
         write_source_range_val(output, e->source_range);
         fputc('}', output);
     }
+    free(sym_ids);
 
     /* Abstract memory_locations[] from DFG */
     fputs("],\"memory_locations\":[", output);
