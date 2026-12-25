@@ -1013,6 +1013,9 @@ function applyFocusHighlight() {
     for (const p of rec.paths) p.classList.remove("focus-active");
     for (const l of rec.labels) l.classList.remove("focus-active");
   }
+  if (app.renderedGraph?.focusEdgeLayer) {
+    app.renderedGraph.focusEdgeLayer.replaceChildren();
+  }
 
   const focusId = app.pinnedNodeId ?? app.hoveredNodeId;
   if (!focusId || !app.renderedGraph?.nodes.has(String(focusId))) {
@@ -1027,6 +1030,60 @@ function applyFocusHighlight() {
     app.nodeElements.get(nid)?.classList.add("focus-active");
   }
   app.nodeElements.get(String(focusId))?.classList.add("focus-origin");
+
+  if (app.renderedGraph.onDemandEdges && app.renderedGraph.focusEdgeLayer) {
+    /*
+     * Render edges on-demand for huge graphs (zero upfront SVG edge DOM cost).
+     * Prioritize direct 1-hop edges of focusId first, then transitive edges up to cap.
+     */
+    const MAX_ONDEMAND_EDGES = 220;
+    const directIds = new Set();
+    const orderedEdgeIds = [];
+    const activeFilter = edgeFilter.value;
+    const edgeVisible = e => activeFilter === "all" || edgeCategory(e.kind) === activeFilter;
+
+    for (const list of [app.incomingAdj.get(String(focusId)) || [], app.outgoingAdj.get(String(focusId)) || []]) {
+      for (const e of list) {
+        if (!edgeVisible(e) || directIds.has(e.id)) continue;
+        directIds.add(e.id);
+        orderedEdgeIds.push(e.id);
+      }
+    }
+    for (const eid of activeEdges) {
+      if (orderedEdgeIds.length >= MAX_ONDEMAND_EDGES) break;
+      if (!directIds.has(eid)) orderedEdgeIds.push(eid);
+    }
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < orderedEdgeIds.length && i < MAX_ONDEMAND_EDGES; i++) {
+      const edge = app.renderedGraph.edges.get(orderedEdgeIds[i]);
+      if (!edge) continue;
+      const sp = app.nodePositions.get(edge.source_id);
+      const tp = app.nodePositions.get(edge.target_id);
+      if (!sp || !tp) continue;
+      const sx = sp.x + sp.width / 2;
+      const sy = sp.y + sp.height / 2;
+      const tx = tp.x + tp.width / 2;
+      const ty = tp.y + tp.height / 2;
+      const dx = tx - sx;
+      const dy = ty - sy;
+      const mx = (sx + tx) / 2 - dy * 0.08;
+      const my = (sy + ty) / 2 + dx * 0.08;
+      const cat = edgeCategory(edge.kind);
+      const path = svg("path", {
+        d: `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`,
+        class: `edge ${cat} focus-active`,
+        "marker-end": `url(#arrow-${cat})`
+      });
+      path.addEventListener("click", ev => {
+        ev.stopPropagation();
+        inspectEdge(edge);
+      });
+      frag.appendChild(path);
+    }
+    app.renderedGraph.focusEdgeLayer.appendChild(frag);
+    return;
+  }
 
   for (const eid of activeEdges) {
     const rec = app.edgeElements.get(eid);
@@ -1354,52 +1411,12 @@ async function renderGraphModel(model, preserveTransform = null) {
     app.nodeElements.set(n.id, gEl);
   }
 
-  /* 3. Draw edges (fast curved edges for large grid layout, or exact ELK orthogonal routes) */
+  /* 3. Draw edges (on-demand layer for huge grid graphs, or exact ELK orthogonal routes) */
   if (useFastGrid) {
-    const edgeFrag = document.createDocumentFragment();
-    for (const edge of validEdges) {
-      const sp = app.nodePositions.get(edge.source_id);
-      const tp = app.nodePositions.get(edge.target_id);
-      if (!sp || !tp) continue;
-      const sx = sp.x + sp.width / 2;
-      const sy = sp.y + sp.height / 2;
-      const tx = tp.x + tp.width / 2;
-      const ty = tp.y + tp.height / 2;
-      const dx = tx - sx;
-      const dy = ty - sy;
-      const mx = (sx + tx) / 2 - dy * 0.08;
-      const my = (sy + ty) / 2 + dx * 0.08;
-      const cat = edgeCategory(edge.kind);
-      let edgeRec = app.edgeElements.get(edge.id);
-      if (!edgeRec) {
-        edgeRec = { paths: [], labels: [] };
-        app.edgeElements.set(edge.id, edgeRec);
-      }
-      const path = svg("path", {
-        d: `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`,
-        class: `edge ${cat}`,
-        "marker-end": `url(#arrow-${cat})`
-      });
-      path.addEventListener("click", ev => {
-        ev.stopPropagation();
-        inspectEdge(edge);
-      });
-      edgeFrag.appendChild(path);
-      edgeRec.paths.push(path);
-
-      if (edge.label) {
-        const lbl = svg("text", {
-          x: mx + 4,
-          y: my - 4,
-          class: "edge-label",
-          "data-cat": cat
-        });
-        lbl.textContent = edge.label;
-        edgeFrag.appendChild(lbl);
-        edgeRec.labels.push(lbl);
-      }
-    }
-    viewport.appendChild(edgeFrag);
+    const focusEdgeLayer = svg("g", { class: "focus-edge-layer" });
+    viewport.appendChild(focusEdgeLayer);
+    app.renderedGraph.onDemandEdges = true;
+    app.renderedGraph.focusEdgeLayer = focusEdgeLayer;
   } else {
     function drawContainerEdges(container, ox = 0, oy = 0) {
       const cx = ox + (container.x || 0);
@@ -1460,7 +1477,7 @@ async function renderGraphModel(model, preserveTransform = null) {
   }
 
   const modeNote = useFastGrid
-    ? " · fast grid (hover/click a node to trace dependencies)"
+    ? " · large-graph mode (hover/click any node to draw its edges)"
     : (isDense ? " · hover/click a node to highlight dependencies" : "");
   setStatus(`${nodes.length} nodes${groups.length ? ` · ${groups.length} groups` : ""} · ${validEdges.length} edges${modeNote}`);
   if (preserveTransform) {
