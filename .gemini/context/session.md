@@ -181,11 +181,12 @@ Progress
   - `install.sh` & `uninstall.sh` (local/user/system/custom prefix install, manifest-scoped safe uninstall, post-install execution check).
   - Relocatable `share/imus/graph-ui` resolution in `CLI/cli.c` (`_NSGetExecutablePath` / `/proc/self/exe`), `Makefile` targets (`doctor`, `bootstrap`, `bootstrap-check`, `rebuild`, `install`, `install-user`, `install-local`, `uninstall`, `test_install`), `docs/build_and_install.md`, `README.md`, and `tests/test_install.sh` (10/10 PASS).
 
-- VERIFIED (`IMPLEMENTED` on macOS; Ubuntu GCP VM exercised on `curl` 637 files):
-  - Fixed glibc `realpath()` feature macros (`_DEFAULT_SOURCE 1`, `_XOPEN_SOURCE 700`) in `src/analysis/frontend_clang.c` and `CLI/cli.c`.
-  - Fixed 25+ min partial-ingestion hang (`src/dfg/dfg.c` TU-scoped fallback, `src/export/analysis_json.c` `O(N)` file tally + `collect_function_bundle_symbols()`, `CLI/cli.c` `[1/4]`–`[4/4]` live progress). Phase 8a dropped `804.79 ms -> 535.25 ms` on IMUS repo.
-  - Fixed remote VM / GCP visualizer networking & auto-load (`CLI/cli.h`, `CLI/cli.c`, `graph-ui/analysis.js`): `-H/--host`, `ThreadingHTTPServer`, `/` 302 redirect, HTTP `/data/project.analysis.json` auto-load fallback, `gzip` compression, `Cache-Control: no-cache`, and `BrokenPipeError` suppression.
-  - Fixed Safari pan/zoom freeze, `curl/lib/` ELK crash, and dense-graph hairball (`graph-ui/analysis.html`, `graph-ui/analysis.js`): removed per-node SVG `drop-shadow`, hierarchical sub-module collapsing in `buildModuleInternalGraph()`, `computeFastGridLayout()` safeguard (`>120` nodes or `>350` edges), and `.dense-graph` mode (`>80` edges).
+- VERIFIED (`IMPLEMENTED` on macOS; Ubuntu GCP VM exercised on `curl` 637 files & `sqlite`):
+  - Fixed glibc `realpath()` feature macros (`_DEFAULT_SOURCE 1`, `_XOPEN_SOURCE 700`) in `src/analysis/frontend_clang.c` and `CLI/cli.c` (`99b5609`).
+  - Fixed 25+ min partial-ingestion hang (`src/dfg/dfg.c` TU-scoped fallback, `src/export/analysis_json.c` `O(N)` file tally + `collect_function_bundle_symbols()`, `CLI/cli.c` `[1/4]`–`[4/4]` live progress) (`87aace1`). Phase 8a dropped `804.79 ms -> 535.25 ms` on IMUS repo.
+  - Fixed remote VM / GCP visualizer networking & auto-load (`CLI/cli.h`, `CLI/cli.c`, `graph-ui/analysis.js`): `-H/--host`, `ThreadingHTTPServer`, `/` 302 redirect (`ead2a18`), HTTP `/data/project.analysis.json` auto-load fallback (`46a5838`), `gzip` compression, `Cache-Control: no-cache`, and `BrokenPipeError` suppression (`738fae2`).
+  - Fixed Safari pan/zoom freeze, `curl/lib/` ELK/DOM crash, and dense-graph hairball (`graph-ui/analysis.html`, `graph-ui/analysis.js`): removed per-node SVG `drop-shadow`, hierarchical sub-module collapsing in `buildModuleInternalGraph()`, `computeFastGridLayout()` safeguard (`>120` nodes or `>350` edges), `.dense-graph` mode (`>80` edges) (`738fae2`), and on-demand edge rendering (`focus-edge-layer`, capped at 220 edges) for large graphs (`bdc8c41`).
+  - Added `--allow-partial-reconcile` (`include/ir_ingestion.h`, `src/analysis/ingestion.c`, `CLI/cli.h`, `CLI/cli.c`, `tests/test_cli.c`) so best-effort cross-file symbol reconciliation & call resolution can run on partial repos (`081528a`).
   - Documented all findings and fixes in `docs/optimizations.md` (Section 5).
 
 Files changed
@@ -196,28 +197,32 @@ Files changed
 - `src/export/analysis_json.c`, `tests/test_custom.c`
 - `include/ir_base.h`, `include/ir_entity.h`, `src/ir/ir_entity.c`, `src/ir/ir_reconcile.c`, `src/dfg/dfg.c`
 - `include/ir_ingestion.h`, `src/analysis/frontend_treesitter.c`, `src/cfg/cfg.c`
-- `scripts/doctor.sh`, `scripts/bootstrap.sh`, `install.sh`, `uninstall.sh`, `tests/test_install.sh`, `docs/build_and_install.md`, `README.md`
+- `scripts/doctor.sh`, `scripts/bootstrap.sh`, `install.sh`, `uninstall.sh`, `tests/test_install.sh`, `docs/build_and_install.md`, `docs/optimizations.md`, `README.md`
 - `.gemini/context/session.md`, `.gemini/context/status.md`
 
 Tests
 
-- `make test_all` — PASSED (0 warnings).
-- `make imus` — PASSED (`build/imus` built with 0 warnings; E2E verified on `tests/fixtures/multifile_calls`).
+- `make test_all` — PASSED (0 warnings; both `FRONTEND_CLANG` and `FRONTEND_TREE_SITTER`).
+- `make imus` — PASSED (`build/imus` built with 0 warnings; verified `--allow-partial-reconcile` emits `"symbols_reconciled":true,"calls_resolved":true`).
+- `make test_install` — PASSED (10/10).
 - `node --check graph-ui/analysis.js` — PASSED.
-- `make test_benchmark DIR=. BENCH_FRONTEND=clang BENCH_VIZ=0 BENCH_BROWSER=0` — PASSED (`34/34 COMPLETE`, `152.84 ms` mean Phase 2 parse).
+- `make test_benchmark DIR=. BENCH_FRONTEND=clang BENCH_VIZ=0 BENCH_BROWSER=0` — PASSED (`35/35 COMPLETE`, Phase 2 `110.24 ms`, Phase 6 `35.23 ms`, Phase 8a `535.25 ms`).
 
-Remaining work
+Handoff: Newly Observed Issues (SQLite & Large Real-World Repos)
 
-- Next major C pipeline bottlenecks visible in benchmark (`3,174.63 ms` total):
-  - Phases 4b/4c Call & Reference Resolution (`1,733.94 ms`, `54.6%` of core runtime — awaiting Issue #3 Part 2 indexed symbol lookup).
-  - Phase 8a Two-Tier JSON Export (`804.79 ms`, `25.4%`).
-  - Phase 7 PDG Build & Validation (`416.02 ms`, `13.1%`).
-- Verify `HAS_TREESITTER=1` build/tests in Alpine/Linux VM.
-
-Known blockers
-
-- Host macOS lacks Homebrew `tree-sitter` (`HAS_TREESITTER=0`), so `FRONTEND_TREE_SITTER` tests remain skipped on host.
+1. **Header Discovery & System-Header Shadowing (Observed on SQLite):**
+   - Many files failed Clang parsing with `fatal error: 'sqlite3.h' file not found`, `'tcl.h' file not found`, `'windows.h' file not found`, `'sqlite.h' file not found`, `'sqlite3.c' file not found` (build-generated headers like `sqlite3.h` do not exist in a fresh `git clone`, and optional SDK headers like Tcl/Windows are absent).
+   - Auto-adding every project header directory as `-I<dir>` caused `./ext/wasm/libc/include/time.h` to shadow `/usr/include/time.h`, triggering `typedef redefinition` and `redefinition of 'timeval'` errors on unrelated Linux files!
+   - `--compile-commands <FILE>` is validated in `CLI/cli.c` but not yet parsed/wired into per-file Clang arguments.
+2. **Test Directory Discovery (`test/` vs `tests/`):**
+   - `./test/*.c` files in SQLite were discovered even without `--include-tests` because `kDefaultExcludedDirs` excludes `tests` (plural) and not `test` (singular) or `mptest` / `tool`.
+3. **Tree-sitter Fallback Strictness on Macro-Heavy C Files:**
+   - When Clang failed on SQLite files (e.g., `./src/sqlite3ext.h`, `./src/test_delete.c`, `./src/tclsqlite.c`, `./ext/rbu/sqlite3rbu.c`), Tree-sitter fallback ran but was still marked `incomplete or failed parse` because `ingestion.c` requires `IR_STATUS_VALID` (zero CST `ERROR` nodes), rejecting valid macro-heavy C files that Tree-sitter partially parsed (`IR_STATUS_PARTIAL`).
+4. **Remaining Core Pipeline Bottlenecks:**
+   - Phases 4b/4c Call & Reference Resolution (`~1,733 ms` on 35-file IMUS repo — Issue #3 Part 2: indexed symbol lookup in `src/ir/ir_reconcile.c`, critical before running `--allow-partial-reconcile` on 600+ file repos).
+   - Phase 7 PDG Build & Validation (`416–1,106 ms` on large high-edge-count functions).
+   - Alpine Linux (`apk`) VM verification of bootstrap/install scripts.
 
 Next action
 
-Proceed to the next optimization bottleneck (e.g. Phase 8a JSON export read-once source buffer cache or Phase 4b/4c/6 indexed symbol lookup), or commit the completed changes on `optimizations`.
+In the next session, address the SQLite discovery/header findings (wire `--compile-commands`, avoid `-I` shadowing system `libc` headers like `ext/wasm/libc/include`, exclude `test/` by default, and consider accepting `IR_STATUS_PARTIAL` on Tree-sitter fallback or improving macro tolerance) and/or implement Issue #3 Part 2 (indexed symbol lookup in `src/ir/ir_reconcile.c`).
