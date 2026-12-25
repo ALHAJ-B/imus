@@ -516,39 +516,90 @@ function buildModuleInternalGraph(dirId) {
     entityKind: "DIRECTORY"
   }];
 
-  const internalFiles = (p.files || []).filter(f => isPathUnderDir(f.dir_path, dir.path));
-  const internalSet = new Set(internalFiles.map(f => Number(f.id)));
-  const nodes = internalFiles.map(f => makeFileGraphNode(f, groupId));
-  const nodeIds = new Set(nodes.map(n => n.id));
-  const edges = [];
+  const childDirs = p._childrenByDir.get(Number(dir.id)) || [];
+  const nodes = [];
+  const nodeIds = new Set();
 
+  /* Collapse immediate child subdirectories into clickable module nodes */
+  for (const cd of childDirs) {
+    const id = `dir:${cd.id}`;
+    nodes.push({
+      id,
+      parentId: groupId,
+      rawId: cd.id,
+      entityKind: "DIRECTORY",
+      badge: "MODULE",
+      cssClass: "module",
+      title: `${cd.name}/`,
+      subtitle: `${cd.total_file_count} files · ${cd.function_count} fns`,
+      sourceLabel: cd.path,
+      data: cd
+    });
+    nodeIds.add(id);
+  }
+
+  /* Include only direct files in this directory (subdirectories are collapsed above) */
+  const directFiles = (p.files || []).filter(f => (f.dir_path || ".") === dir.path);
+  for (const f of directFiles) {
+    const n = makeFileGraphNode(f, groupId);
+    nodes.push(n);
+    nodeIds.add(n.id);
+  }
+
+  const mapFileToEndpoint = f => {
+    const fDir = f.dir_path || ".";
+    if (fDir === dir.path) return `file:${f.id}`;
+    if (isPathUnderDir(fDir, dir.path)) {
+      const sub = topModuleAncestor(fDir, dir.path);
+      if (sub && nodeIds.has(`dir:${sub.id}`)) return `dir:${sub.id}`;
+    }
+    return null;
+  };
+
+  const edgeAgg = new Map();
   for (const fe of p.file_edges || []) {
-    const sIn = internalSet.has(Number(fe.source_file_id));
-    const tIn = internalSet.has(Number(fe.target_file_id));
-    if (!sIn && !tIn) continue;
+    const sf = p._fileById.get(Number(fe.source_file_id));
+    const tf = p._fileById.get(Number(fe.target_file_id));
+    if (!sf || !tf) continue;
 
-    for (const fid of [fe.source_file_id, fe.target_file_id]) {
-      const key = `file:${fid}`;
-      if (!nodeIds.has(key)) {
-        const extFile = p._fileById.get(Number(fid));
-        if (extFile) {
-          nodes.push(makeFileGraphNode(extFile, null));
-          nodeIds.add(key);
-        }
+    let sEp = mapFileToEndpoint(sf);
+    let tEp = mapFileToEndpoint(tf);
+    if (!sEp && !tEp) continue;
+
+    if (!sEp) {
+      sEp = `file:${sf.id}`;
+      if (!nodeIds.has(sEp)) {
+        nodes.push(makeFileGraphNode(sf, null));
+        nodeIds.add(sEp);
       }
     }
+    if (!tEp) {
+      tEp = `file:${tf.id}`;
+      if (!nodeIds.has(tEp)) {
+        nodes.push(makeFileGraphNode(tf, null));
+        nodeIds.add(tEp);
+      }
+    }
+    if (sEp === tEp) continue;
 
-    edges.push({
-      id: `fe:${fe.id}`,
-      source_id: `file:${fe.source_file_id}`,
-      target_id: `file:${fe.target_file_id}`,
+    const key = `${sEp}->${tEp}:${fe.kind}`;
+    const cur = edgeAgg.get(key) || {
+      id: `me:${edgeAgg.size + 1}`,
+      source_id: sEp,
+      target_id: tEp,
       kind: fe.kind,
       certainty: "CONFIRMED",
-      weight: fe.weight,
-      label: fe.weight > 1 ? `${fe.kind} (×${fe.weight})` : fe.kind,
+      weight: 0,
       data: fe
-    });
+    };
+    cur.weight += fe.weight || 1;
+    edgeAgg.set(key, cur);
   }
+
+  const edges = [...edgeAgg.values()].map(e => ({
+    ...e,
+    label: e.weight > 1 ? `${e.kind} (×${e.weight})` : e.kind
+  }));
 
   return {
     direction: "RIGHT",
@@ -992,13 +1043,83 @@ function clearPinnedFocus() {
   applyFocusHighlight();
 }
 
+const LARGE_GRAPH_NODE_LIMIT = 120;
+const LARGE_GRAPH_EDGE_LIMIT = 350;
+const DENSE_EDGE_THRESHOLD = 80;
+
+/*
+ * Fast O(V + E) deterministic clustered grid layout used when a graph exceeds
+ * ELK.js's interactive budget (preventing browser freezes / OOM on large modules
+ * like curl/lib/).
+ */
+function computeFastGridLayout(groups, nodes) {
+  const NODE_W = 235;
+  const NODE_H = 70;
+  const GAP_X = 32;
+  const GAP_Y = 26;
+  const PAD_TOP = 48;
+  const PAD_SIDE = 20;
+  const PAD_BOTTOM = 20;
+
+  const grouped = new Map(groups.map(g => [g.id, []]));
+  const ungrouped = [];
+  for (const n of nodes) {
+    if (n.parentId && grouped.has(n.parentId)) grouped.get(n.parentId).push(n);
+    else ungrouped.push(n);
+  }
+
+  let cursorX = 24;
+  let maxX = 24;
+  let maxY = 24;
+
+  for (const g of groups) {
+    const members = grouped.get(g.id) || [];
+    const cols = Math.max(1, Math.ceil(Math.sqrt(members.length || 1)));
+    const rows = Math.max(1, Math.ceil(members.length / cols));
+    const gw = PAD_SIDE * 2 + cols * NODE_W + Math.max(0, cols - 1) * GAP_X;
+    const gh = PAD_TOP + PAD_BOTTOM + rows * NODE_H + Math.max(0, rows - 1) * GAP_Y;
+    const gx = cursorX;
+    const gy = 24;
+    app.nodePositions.set(g.id, { x: gx, y: gy, width: gw, height: gh });
+
+    members.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const nx = gx + PAD_SIDE + col * (NODE_W + GAP_X);
+      const ny = gy + PAD_TOP + row * (NODE_H + GAP_Y);
+      app.nodePositions.set(n.id, { x: nx, y: ny, width: NODE_W, height: NODE_H });
+    });
+
+    cursorX = gx + gw + 64;
+    maxX = Math.max(maxX, gx + gw + 24);
+    maxY = Math.max(maxY, gy + gh + 24);
+  }
+
+  if (ungrouped.length > 0) {
+    const cols = Math.max(1, Math.ceil(Math.sqrt(ungrouped.length)));
+    const baseX = cursorX;
+    const baseY = 24;
+    ungrouped.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const nx = baseX + col * (NODE_W + GAP_X);
+      const ny = baseY + row * (NODE_H + GAP_Y);
+      app.nodePositions.set(n.id, { x: nx, y: ny, width: NODE_W, height: NODE_H });
+      maxX = Math.max(maxX, nx + NODE_W + 24);
+      maxY = Math.max(maxY, ny + NODE_H + 24);
+    });
+  }
+
+  return { width: maxX, height: maxY };
+}
+
 async function renderGraphModel(model, preserveTransform = null) {
   if (typeof ELK === "undefined") {
     throw new Error("ELK.js did not load; check network access to cdn.jsdelivr.net.");
   }
 
   viewport.replaceChildren();
-  viewport.classList.remove("has-focus");
+  viewport.classList.remove("has-focus", "dense-graph");
   app.nodeElements.clear();
   app.edgeElements.clear();
   app.outgoingAdj.clear();
@@ -1061,53 +1182,68 @@ async function renderGraphModel(model, preserveTransform = null) {
 
   const allValidIds = new Set([...groupMap.keys(), ...nodes.map(n => n.id)]);
   const validEdges = edges.filter(e => allValidIds.has(e.source_id) && allValidIds.has(e.target_id));
-  const rootElkEdges = [];
-  for (const e of validEdges) {
-    const elkEdge = {
-      id: e.id,
-      sources: [e.source_id],
-      targets: [e.target_id]
+
+  const useFastGrid = nodes.length > LARGE_GRAPH_NODE_LIMIT || validEdges.length > LARGE_GRAPH_EDGE_LIMIT;
+  const isDense = validEdges.length > DENSE_EDGE_THRESHOLD;
+  if (isDense) {
+    viewport.classList.add("dense-graph");
+  }
+
+  let layout = null;
+  let bounds = { width: 1, height: 1 };
+
+  if (useFastGrid) {
+    bounds = computeFastGridLayout(groups, nodes);
+  } else {
+    const rootElkEdges = [];
+    for (const e of validEdges) {
+      const elkEdge = {
+        id: e.id,
+        sources: [e.source_id],
+        targets: [e.target_id]
+      };
+      const srcParent = parentByNodeId.get(e.source_id) || null;
+      const dstParent = parentByNodeId.get(e.target_id) || null;
+      if (srcParent && srcParent === dstParent && groupMap.has(srcParent)) {
+        groupMap.get(srcParent).edges.push(elkEdge);
+      } else {
+        rootElkEdges.push(elkEdge);
+      }
+    }
+
+    const elkGraph = {
+      id: "imus_root",
+      layoutOptions: {
+        "elk.algorithm": "layered",
+        "elk.direction": model.direction || "RIGHT",
+        "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+        "elk.edgeRouting": "ORTHOGONAL",
+        "elk.spacing.nodeNode": "28",
+        "elk.spacing.edgeNode": "20",
+        "elk.spacing.edgeEdge": "14",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "56",
+        "elk.layered.spacing.edgeNodeBetweenLayers": "22",
+        "elk.layered.spacing.edgeEdgeBetweenLayers": "14",
+        "elk.layered.cycleBreaking.strategy": "GREEDY"
+      },
+      children: topChildren,
+      edges: rootElkEdges
     };
-    const srcParent = parentByNodeId.get(e.source_id) || null;
-    const dstParent = parentByNodeId.get(e.target_id) || null;
-    if (srcParent && srcParent === dstParent && groupMap.has(srcParent)) {
-      groupMap.get(srcParent).edges.push(elkEdge);
-    } else {
-      rootElkEdges.push(elkEdge);
+
+    layout = await new ELK().layout(elkGraph);
+    bounds = { width: layout.width || 1, height: layout.height || 1 };
+
+    /* Index absolute positions recursively */
+    function indexPositions(container, ox = 0, oy = 0) {
+      for (const child of container.children || []) {
+        const x = ox + (child.x || 0);
+        const y = oy + (child.y || 0);
+        app.nodePositions.set(child.id, { x, y, width: child.width || 235, height: child.height || 70 });
+        indexPositions(child, x, y);
+      }
     }
+    indexPositions(layout);
   }
-
-  const elkGraph = {
-    id: "imus_root",
-    layoutOptions: {
-      "elk.algorithm": "layered",
-      "elk.direction": model.direction || "RIGHT",
-      "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-      "elk.edgeRouting": "ORTHOGONAL",
-      "elk.spacing.nodeNode": "28",
-      "elk.spacing.edgeNode": "20",
-      "elk.spacing.edgeEdge": "14",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "56",
-      "elk.layered.spacing.edgeNodeBetweenLayers": "22",
-      "elk.layered.spacing.edgeEdgeBetweenLayers": "14",
-      "elk.layered.cycleBreaking.strategy": "GREEDY"
-    },
-    children: topChildren,
-    edges: rootElkEdges
-  };
-
-  const layout = await new ELK().layout(elkGraph);
-
-  /* Index absolute positions recursively */
-  function indexPositions(container, ox = 0, oy = 0) {
-    for (const child of container.children || []) {
-      const x = ox + (child.x || 0);
-      const y = oy + (child.y || 0);
-      app.nodePositions.set(child.id, { x, y, width: child.width || 235, height: child.height || 70 });
-      indexPositions(child, x, y);
-    }
-  }
-  indexPositions(layout);
 
   const nodeById = new Map([
     ...groups.map(g => [g.id, g]),
@@ -1218,70 +1354,120 @@ async function renderGraphModel(model, preserveTransform = null) {
     app.nodeElements.set(n.id, gEl);
   }
 
-  /* 3. Draw routed edges using each edge's exact ELK coordinate container origin */
-  function drawContainerEdges(container, ox = 0, oy = 0) {
-    const cx = ox + (container.x || 0);
-    const cy = oy + (container.y || 0);
-    for (const le of container.edges || []) {
-      const edge = edgeById.get(le.id);
-      if (!edge) continue;
-      let ex = cx;
-      let ey = cy;
-      if (le.container) {
-        if (le.container === "imus_root") {
-          ex = 0;
-          ey = 0;
-        } else if (app.nodePositions.has(le.container)) {
-          const cpos = app.nodePositions.get(le.container);
-          ex = cpos.x;
-          ey = cpos.y;
-        }
-      }
+  /* 3. Draw edges (fast curved edges for large grid layout, or exact ELK orthogonal routes) */
+  if (useFastGrid) {
+    const edgeFrag = document.createDocumentFragment();
+    for (const edge of validEdges) {
+      const sp = app.nodePositions.get(edge.source_id);
+      const tp = app.nodePositions.get(edge.target_id);
+      if (!sp || !tp) continue;
+      const sx = sp.x + sp.width / 2;
+      const sy = sp.y + sp.height / 2;
+      const tx = tp.x + tp.width / 2;
+      const ty = tp.y + tp.height / 2;
+      const dx = tx - sx;
+      const dy = ty - sy;
+      const mx = (sx + tx) / 2 - dy * 0.08;
+      const my = (sy + ty) / 2 + dx * 0.08;
       const cat = edgeCategory(edge.kind);
       let edgeRec = app.edgeElements.get(edge.id);
       if (!edgeRec) {
         edgeRec = { paths: [], labels: [] };
         app.edgeElements.set(edge.id, edgeRec);
       }
-      for (const sec of le.sections || []) {
-        const pts = [sec.startPoint, ...(sectionBends(sec)), sec.endPoint];
-        const d = pts.map((p, idx) => `${idx ? "L" : "M"} ${ex + p.x} ${ey + p.y}`).join(" ");
-        const path = svg("path", {
-          d,
-          class: `edge ${cat}`,
-          "marker-end": `url(#arrow-${cat})`
-        });
-        path.addEventListener("click", ev => {
-          ev.stopPropagation();
-          inspectEdge(edge);
-        });
-        viewport.appendChild(path);
-        edgeRec.paths.push(path);
+      const path = svg("path", {
+        d: `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`,
+        class: `edge ${cat}`,
+        "marker-end": `url(#arrow-${cat})`
+      });
+      path.addEventListener("click", ev => {
+        ev.stopPropagation();
+        inspectEdge(edge);
+      });
+      edgeFrag.appendChild(path);
+      edgeRec.paths.push(path);
 
-        if (edge.label) {
-          const mid = pts[Math.floor(pts.length / 2)];
-          const lbl = svg("text", {
-            x: ex + mid.x + 4,
-            y: ey + mid.y - 4,
-            class: "edge-label",
-            "data-cat": cat
-          });
-          lbl.textContent = edge.label;
-          viewport.appendChild(lbl);
-          edgeRec.labels.push(lbl);
-        }
+      if (edge.label) {
+        const lbl = svg("text", {
+          x: mx + 4,
+          y: my - 4,
+          class: "edge-label",
+          "data-cat": cat
+        });
+        lbl.textContent = edge.label;
+        edgeFrag.appendChild(lbl);
+        edgeRec.labels.push(lbl);
       }
     }
-    for (const ch of container.children || []) drawContainerEdges(ch, cx, cy);
-  }
-  drawContainerEdges(layout);
+    viewport.appendChild(edgeFrag);
+  } else {
+    function drawContainerEdges(container, ox = 0, oy = 0) {
+      const cx = ox + (container.x || 0);
+      const cy = oy + (container.y || 0);
+      for (const le of container.edges || []) {
+        const edge = edgeById.get(le.id);
+        if (!edge) continue;
+        let ex = cx;
+        let ey = cy;
+        if (le.container) {
+          if (le.container === "imus_root") {
+            ex = 0;
+            ey = 0;
+          } else if (app.nodePositions.has(le.container)) {
+            const cpos = app.nodePositions.get(le.container);
+            ex = cpos.x;
+            ey = cpos.y;
+          }
+        }
+        const cat = edgeCategory(edge.kind);
+        let edgeRec = app.edgeElements.get(edge.id);
+        if (!edgeRec) {
+          edgeRec = { paths: [], labels: [] };
+          app.edgeElements.set(edge.id, edgeRec);
+        }
+        for (const sec of le.sections || []) {
+          const pts = [sec.startPoint, ...(sectionBends(sec)), sec.endPoint];
+          const d = pts.map((p, idx) => `${idx ? "L" : "M"} ${ex + p.x} ${ey + p.y}`).join(" ");
+          const path = svg("path", {
+            d,
+            class: `edge ${cat}`,
+            "marker-end": `url(#arrow-${cat})`
+          });
+          path.addEventListener("click", ev => {
+            ev.stopPropagation();
+            inspectEdge(edge);
+          });
+          viewport.appendChild(path);
+          edgeRec.paths.push(path);
 
-  setStatus(`${nodes.length} nodes${groups.length ? ` · ${groups.length} groups` : ""} · ${validEdges.length} edges`);
+          if (edge.label) {
+            const mid = pts[Math.floor(pts.length / 2)];
+            const lbl = svg("text", {
+              x: ex + mid.x + 4,
+              y: ey + mid.y - 4,
+              class: "edge-label",
+              "data-cat": cat
+            });
+            lbl.textContent = edge.label;
+            viewport.appendChild(lbl);
+            edgeRec.labels.push(lbl);
+          }
+        }
+      }
+      for (const ch of container.children || []) drawContainerEdges(ch, cx, cy);
+    }
+    drawContainerEdges(layout);
+  }
+
+  const modeNote = useFastGrid
+    ? " · fast grid (hover/click a node to trace dependencies)"
+    : (isDense ? " · hover/click a node to highlight dependencies" : "");
+  setStatus(`${nodes.length} nodes${groups.length ? ` · ${groups.length} groups` : ""} · ${validEdges.length} edges${modeNote}`);
   if (preserveTransform) {
     app.transform = { ...preserveTransform };
     setTransform();
   } else {
-    fitGraph(layout.width || 1, layout.height || 1);
+    fitGraph(bounds.width || 1, bounds.height || 1);
   }
 }
 

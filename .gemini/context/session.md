@@ -181,6 +181,13 @@ Progress
   - `install.sh` & `uninstall.sh` (local/user/system/custom prefix install, manifest-scoped safe uninstall, post-install execution check).
   - Relocatable `share/imus/graph-ui` resolution in `CLI/cli.c` (`_NSGetExecutablePath` / `/proc/self/exe`), `Makefile` targets (`doctor`, `bootstrap`, `bootstrap-check`, `rebuild`, `install`, `install-user`, `install-local`, `uninstall`, `test_install`), `docs/build_and_install.md`, `README.md`, and `tests/test_install.sh` (10/10 PASS).
 
+- VERIFIED (`IMPLEMENTED` on macOS; Ubuntu GCP VM exercised on `curl` 637 files):
+  - Fixed glibc `realpath()` feature macros (`_DEFAULT_SOURCE 1`, `_XOPEN_SOURCE 700`) in `src/analysis/frontend_clang.c` and `CLI/cli.c`.
+  - Fixed 25+ min partial-ingestion hang (`src/dfg/dfg.c` TU-scoped fallback, `src/export/analysis_json.c` `O(N)` file tally + `collect_function_bundle_symbols()`, `CLI/cli.c` `[1/4]`–`[4/4]` live progress). Phase 8a dropped `804.79 ms -> 535.25 ms` on IMUS repo.
+  - Fixed remote VM / GCP visualizer networking & auto-load (`CLI/cli.h`, `CLI/cli.c`, `graph-ui/analysis.js`): `-H/--host`, `ThreadingHTTPServer`, `/` 302 redirect, HTTP `/data/project.analysis.json` auto-load fallback, `gzip` compression, `Cache-Control: no-cache`, and `BrokenPipeError` suppression.
+  - Fixed Safari pan/zoom freeze, `curl/lib/` ELK crash, and dense-graph hairball (`graph-ui/analysis.html`, `graph-ui/analysis.js`): removed per-node SVG `drop-shadow`, hierarchical sub-module collapsing in `buildModuleInternalGraph()`, `computeFastGridLayout()` safeguard (`>120` nodes or `>350` edges), and `.dense-graph` mode (`>80` edges).
+  - Documented all findings and fixes in `docs/optimizations.md` (Section 5).
+
 Files changed
 
 - `CLI/cli.h`, `CLI/cli.c`, `tests/test_cli.c`, `Makefile`

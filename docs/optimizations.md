@@ -114,6 +114,53 @@ Before touching any frontend code, `parse_c_clang_timed()` was added to measure 
 
 ### Remaining Top Bottlenecks (Next Targets)
 1. **Phases 4b + 4c Call & Reference Resolution (`1,733.94 ms` — `54.6%` of remaining `3.17 s` core runtime):** Driven by linear entity scans in [`src/ir/ir_reconcile.c`](../src/ir/ir_reconcile.c) — target for **Issue #3 (Part 2): Indexed Symbol Lookup**.
-2. **Phase 8a Two-Tier JSON Export (`804.79 ms` — `25.4%`):** Remaining cost is `snprintf`/`fprintf` formatting and per-function symbol filtering across `410` bundles.
-3. **Phase 7 PDG Build & Validation (`416.02 ms` — `13.1%`):** Dominated by large high-edge-count functions (`analysis_write_project_index_json`: `144.79 ms`).
-4. **Linux VM Verification:** Alpine (`apk`) and Ubuntu/Debian (`apt-get`) bootstrap/install scripts are implemented and need end-to-end execution inside a Linux VM/container to move from `IMPLEMENTED` to `VERIFIED`.
+2. **Phase 8a Two-Tier JSON Export (`535.25 ms`, down from `804.79 ms` after Section 5.2):** Remaining cost is `snprintf`/`fprintf` formatting across function bundles.
+3. **Phase 7 PDG Build & Validation (`416.02 ms` – `1,105.92 ms`):** Dominated by large high-edge-count functions (`ts_walk_cst_ex`, `analysis_write_project_index_json`).
+4. **Alpine Linux VM Verification:** Ubuntu/Debian install & `curl` analysis have been exercised on an Ubuntu GCP VM; Alpine (`apk`) bootstrap/install remains to be verified in an Alpine container.
+
+---
+
+## 5. Real-World Stress Testing (`curl` on Ubuntu GCP VM — 637 Files)
+
+Testing IMUS end-to-end on a fresh Ubuntu VM against `curl` (637 C/header files, `2.27 MiB` `project.analysis.json`) uncovered five additional real-world issues across portability, partial-ingestion scaling, remote VM networking, and large-graph visualization.
+
+### 5.1 Ubuntu / glibc `realpath()` Compilation Failure (`99b5609`)
+* **Symptom:** `./install.sh` on Ubuntu failed with `error: call to undeclared function 'realpath'` in `src/analysis/frontend_clang.c` under `-std=c11 -D_POSIX_C_SOURCE=200809L`.
+* **Root Cause:** On Linux/glibc, `realpath()` requires `_XOPEN_SOURCE >= 500` or `_DEFAULT_SOURCE` (macOS exposes it by default).
+* **Fix:** Added `#define _DEFAULT_SOURCE 1` and `#define _XOPEN_SOURCE 700` before standard headers in [`src/analysis/frontend_clang.c`](../src/analysis/frontend_clang.c) and [`CLI/cli.c`](../CLI/cli.c).
+
+### 5.2 Large-Repo Partial-Ingestion 25+ Minute Hang (`87aace1`)
+* **Symptom:** Running `imus analyse` on `curl` printed `Warning: partial ingestion (596/637 files ingested, 41 failed); exporting available graphs without full cross-file reconciliation.` and then hung silently for 25+ minutes.
+* **Root Causes:**
+  1. **DFG `O(R × N)` Linear Scan ([`src/dfg/dfg.c`](../src/dfg/dfg.c)):** On partial ingestion, `ir_resolve_references()` is skipped, leaving all `IR_TYPE_REFERENCE_EXPR` entities with `resolution_state == RES_UNCHECKED`. `dfg_resolve_reference()` then scanned `1 .. ir_entity_count(ir)` across the entire IR for every global/enum/external reference.
+  2. **JSON Export `O(F × N × G)` & `O(Files × N)` Scans ([`src/export/analysis_json.c`](../src/export/analysis_json.c)):** `analysis_write_function_bundle_json_cached()` scanned all IR entities for every function, and `analysis_write_project_index_json()` scanned all IR entities for every file.
+  3. **Silent Pipeline ([`CLI/cli.c`](../CLI/cli.c)):** No live progress output was printed between ingestion and final completion.
+* **Fixes & Verified Impact:**
+  * Scoped `dfg_resolve_reference()`'s fallback walk to direct children of the enclosing `IR_TYPE_TRANSLATION_UNIT` (`ir_get_first_child` / `ir_get_next_sibling`).
+  * Replaced the `O(Files × N)` file tally in `analysis_write_project_index_json()` with a single `O(N)` pass, and replaced the `O(F × N × G)` loop in `analysis_write_function_bundle_json_cached()` with `collect_function_bundle_symbols()` (LCRS local subtree + DFG/PDG referenced IDs, sorted & deduplicated for byte-identical JSON).
+  * Added flushed `[1/4]`–`[4/4]` stage progress lines in `CLI/cli.c`.
+  * **Result:** Phase 8a dropped from **`804.79 ms` → `535.25 ms`** on the IMUS repo (`make test_benchmark`), and `curl` (637 files) completed analysis and exported a `2.27 MiB` `project.analysis.json`.
+
+### 5.3 Remote VM / GCP Networking & Proxy Failures (`ead2a18`)
+* **Symptoms:**
+  1. Port-forwarding proxy reported `Unable to forward your request to a backend: Couldn't connect to a server on port 8080`.
+  2. Opening `http://127.0.0.1:8080` in Safari on macOS hung because `34.35.91.200` is a remote GCP VM behind a firewall (requiring an SSH tunnel such as `gcloud compute ssh <INSTANCE> --zone=<ZONE> -- -N -L 8080:127.0.0.1:8080` or Cloud Shell Web Preview bridged over SSH).
+* **Root Cause:** `imus visualize` hardcoded binding to `127.0.0.1` using single-threaded `socketserver.TCPServer`, and `/` served `analysis.html` without `?project=/data/<json_name>`.
+* **Fix:** Added `-H, --host <ADDR>` (default `127.0.0.1`, supports `--host 0.0.0.0` for VMs/containers), switched to `http.server.ThreadingHTTPServer` with `allow_reuse_address = True`, and added an HTTP `302` redirect on `/` → `/ui/analysis.html?project=/data/<json_name>` in [`CLI/cli.c`](../CLI/cli.c) & [`CLI/cli.h`](../CLI/cli.h).
+
+### 5.4 Remote Proxy Query-String Stripping & Local Folder Picker (`46a5838`)
+* **Symptom:** When the UI opened in a remote browser without `?project=...` (e.g., stripped by a proxy/auth redirect), the UI prompted to click "Open Folder", which only opens the user's local Mac filesystem instead of the VM's `.imus` directory.
+* **Fix:** Updated [`graph-ui/analysis.js`](../graph-ui/analysis.js) to automatically fetch `/data/project.analysis.json` when served over `http:`/`https:` without a `?project=` query parameter, and aliased `/data/project.analysis.json` to the active JSON target in [`CLI/cli.c`](../CLI/cli.c).
+
+### 5.5 Browser Freeze, Large-Module (`curl/lib/`) Crash, Hairball Readability & Slow Remote Load
+* **Symptoms:**
+  1. Opening `curl`'s `2.27 MiB` export over a remote connection took ~1 minute, and Python logged `BrokenPipeError` tracebacks on reloads/aborts.
+  2. Even after loading, Safari physically froze on pan/zoom.
+  3. Opening large modules like `curl/lib/` (300+ files, thousands of `#include` edges) froze/crashed the browser/VM.
+  4. Even smaller modules were unreadable due to hundreds of overlapping edges and inline labels.
+* **Root Causes & Fixes:**
+  1. **Safari Pan/Zoom Freeze ([`graph-ui/analysis.html`](../graph-ui/analysis.html)):** Removed per-node SVG `filter: drop-shadow(...)` on `.node rect` (which forced WebKit to re-rasterize offscreen filter bitmaps for every node on every pan/zoom frame).
+  2. **Hierarchical Sub-Modules ([`graph-ui/analysis.js`](../graph-ui/analysis.js)):** Updated `buildModuleInternalGraph()` to collapse immediate child subdirectories (e.g. `lib/vtls/`, `lib/vauth/`, `lib/vquic/`) into clickable module nodes rather than flattening all recursive files onto a single canvas.
+  3. **Fast Grid Layout Safeguard ([`graph-ui/analysis.js`](../graph-ui/analysis.js)):** Added `computeFastGridLayout()` when a view exceeds `120` nodes or `350` edges, bypassing ELK.js's super-quadratic `ORTHOGONAL` crossing minimization so large modules render in milliseconds without crashing.
+  4. **Dense-Graph De-clutter Mode ([`graph-ui/analysis.html`](../graph-ui/analysis.html), [`graph-ui/analysis.js`](../graph-ui/analysis.js)):** Added `#viewport.dense-graph` (automatically enabled when `edges > 80`): background edges render faintly (`opacity: 0.14`) and inline edge labels are hidden until a node is hovered or clicked, making the transitive dependency highlight cleanly readable.
+  5. **Gzip Compression, No-Cache & Clean Error Handling ([`CLI/cli.c`](../CLI/cli.c)):** Added on-the-fly `gzip` compression for `.json`/`.js`/`.html`/`.css`/`.svg` (~8–10× smaller transfer), `Cache-Control: no-cache` (preventing stale cached exports when switching repos on the same port), and `BrokenPipeError`/`ConnectionResetError` suppression.
