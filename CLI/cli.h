@@ -22,6 +22,7 @@ typedef struct{
 
 typedef struct {
   const char* input_path;
+  const char* host;
   int port;
   bool no_open;
   bool quiet;

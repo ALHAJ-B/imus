@@ -208,6 +208,12 @@ static void test_top_level_dispatch_and_visualize(void) {
 
     char* viz_ok[] = { "imus", "visualize", "-i", "graph-ui/sample_ir.json", "-p", "8099", "--no-open", NULL };
     assert(run_dispatch_captured(imus_cli_main, ARGV_COUNT(viz_ok), viz_ok, out_buf, sizeof(out_buf), err_buf, sizeof(err_buf)) == 0);
+    assert(strstr(out_buf, "Bind:       127.0.0.1:8099") != NULL);
+    assert(strstr(out_buf, "http://127.0.0.1:8099/ui/analysis.html?project=/data/sample_ir.json") != NULL);
+
+    char* viz_host[] = { "imus", "visualize", "-i", "graph-ui/sample_ir.json", "-H", "0.0.0.0", "-p", "8099", "--no-open", NULL };
+    assert(run_dispatch_captured(imus_cli_main, ARGV_COUNT(viz_host), viz_host, out_buf, sizeof(out_buf), err_buf, sizeof(err_buf)) == 0);
+    assert(strstr(out_buf, "Bind:       0.0.0.0:8099") != NULL);
     assert(strstr(out_buf, "http://127.0.0.1:8099/ui/analysis.html?project=/data/sample_ir.json") != NULL);
 
     char* viz_bad_port[] = { "imus", "visualize", "-i", "graph-ui/sample_ir.json", "-p", "99999", NULL };

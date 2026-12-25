@@ -190,6 +190,7 @@ void init_default_visualize_config(VisualizeConfig *configuration) {
     return;
   }
   configuration->input_path = ".imus";
+  configuration->host = "127.0.0.1";
   configuration->port = 8080;
   configuration->no_open = false;
   configuration->quiet = false;
@@ -764,16 +765,26 @@ int run_visualize_command(const VisualizeConfig *configuration) {
     return 1;
   }
 
+  const char *bind_host =
+    (configuration->host != NULL && configuration->host[0] != '\0')
+      ? configuration->host
+      : "127.0.0.1";
+  const char *url_host =
+    (strcmp(bind_host, "0.0.0.0") == 0 || strcmp(bind_host, "::") == 0)
+      ? "127.0.0.1"
+      : bind_host;
+
   char url[512];
   snprintf(url, sizeof(url),
-           "http://127.0.0.1:%d/ui/analysis.html?project=/data/%s",
-           configuration->port, json_name);
+           "http://%s:%d/ui/analysis.html?project=/data/%s",
+           url_host, configuration->port, json_name);
 
   if (!configuration->quiet) {
     printf("IMUS Visualizer\n");
     printf("----------------------------------\n");
     printf("UI Assets:  %s\n", ui_dir);
     printf("Analysis:   %s/%s\n", data_dir, json_name);
+    printf("Bind:       %s:%d\n", bind_host, configuration->port);
     printf("URL:        %s\n", url);
     printf("Press Ctrl+C to stop the server.\n");
     fflush(stdout);
@@ -783,17 +794,25 @@ int run_visualize_command(const VisualizeConfig *configuration) {
   return 0;
 #else
   static const char *const kPyServerScript =
-    "import functools, http.server, os, socketserver, sys, threading, webbrowser\n"
-    "port = int(sys.argv[1])\n"
-    "ui_dir = os.path.abspath(sys.argv[2])\n"
-    "data_dir = os.path.abspath(sys.argv[3])\n"
-    "open_url = sys.argv[4]\n"
-    "should_open = sys.argv[5] == '1'\n"
+    "import http.server, os, sys, threading, webbrowser\n"
+    "bind_host = sys.argv[1]\n"
+    "port = int(sys.argv[2])\n"
+    "ui_dir = os.path.abspath(sys.argv[3])\n"
+    "data_dir = os.path.abspath(sys.argv[4])\n"
+    "json_name = sys.argv[5]\n"
+    "open_url = sys.argv[6]\n"
+    "should_open = sys.argv[7] == '1'\n"
     "class DualRootHandler(http.server.SimpleHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        clean = self.path.split('?', 1)[0].split('#', 1)[0]\n"
+    "        if clean == '/' or clean == '':\n"
+    "            self.send_response(302)\n"
+    "            self.send_header('Location', f'/ui/analysis.html?project=/data/{json_name}')\n"
+    "            self.end_headers()\n"
+    "            return\n"
+    "        super().do_GET()\n"
     "    def translate_path(self, path):\n"
     "        clean = path.split('?', 1)[0].split('#', 1)[0]\n"
-    "        if clean == '/' or clean == '':\n"
-    "            return os.path.join(ui_dir, 'analysis.html')\n"
     "        if clean.startswith('/ui/'):\n"
     "            rel = os.path.normpath(clean[4:]).lstrip('/')\n"
     "            return os.path.join(ui_dir, rel)\n"
@@ -804,8 +823,9 @@ int run_visualize_command(const VisualizeConfig *configuration) {
     "        return os.path.join(ui_dir, rel)\n"
     "    def log_message(self, fmt, *args):\n"
     "        pass\n"
-    "socketserver.TCPServer.allow_reuse_address = True\n"
-    "with socketserver.TCPServer(('127.0.0.1', port), DualRootHandler) as httpd:\n"
+    "class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):\n"
+    "    allow_reuse_address = True\n"
+    "with ReusableThreadingHTTPServer((bind_host, port), DualRootHandler) as httpd:\n"
     "    if should_open:\n"
     "        threading.Timer(0.35, lambda: webbrowser.open(open_url)).start()\n"
     "    try:\n"
@@ -827,9 +847,11 @@ int run_visualize_command(const VisualizeConfig *configuration) {
       "python3",
       "-c",
       kPyServerScript,
+      bind_host,
       port_str,
       ui_dir,
       data_dir,
+      json_name,
       url,
       configuration->no_open ? "0" : "1",
       (char *)NULL
@@ -895,7 +917,8 @@ void print_visualize_help(void) {
   printf("Options\n");
   printf(" -i, --input <PATH>                Export directory or JSON file (Default: .imus)\n");
   printf(" -d, --directory <DIR>             Alias for --input\n");
-  printf(" -p, --port <PORT>                 Local HTTP server port (Default: 8080)\n");
+  printf(" -H, --host <ADDR>                 Bind address (Default: 127.0.0.1; use 0.0.0.0 in VMs)\n");
+  printf(" -p, --port <PORT>                 HTTP server port (Default: 8080)\n");
   printf("     --no-open                     Do not automatically open the browser\n");
   printf(" -q, --quiet                       Suppress informational output\n");
   printf(" -h, --help                        Show help message\n");
@@ -1019,6 +1042,7 @@ int handle_visualize_cmd(int argc, char **argv) {
   static const struct option long_options[] = {
     {"input", required_argument, NULL, 'i'},
     {"directory", required_argument, NULL, 'd'},
+    {"host", required_argument, NULL, 'H'},
     {"port", required_argument, NULL, 'p'},
     {"no-open", no_argument, NULL, OPT_NO_OPEN},
     {"quiet", no_argument, NULL, 'q'},
@@ -1032,11 +1056,14 @@ int handle_visualize_cmd(int argc, char **argv) {
   optind = 1;
 
   int opt;
-  while ((opt = getopt_long(argc, argv, "i:d:p:qh", long_options, NULL)) != -1) {
+  while ((opt = getopt_long(argc, argv, "i:d:H:p:qh", long_options, NULL)) != -1) {
     switch (opt) {
       case 'i':
       case 'd':
         config.input_path = optarg;
+        break;
+      case 'H':
+        config.host = optarg;
         break;
       case 'p': {
         char *endp = NULL;
