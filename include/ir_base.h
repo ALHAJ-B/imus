@@ -48,6 +48,12 @@ typedef enum {
     IR_STATUS_ERROR_NODE        /* Parser error recovery node */
 } IRStatus;
 
+typedef enum {
+    RES_UNCHECKED = 0,          /* Not yet checked by reconciliation / reference resolution */
+    RES_INTERNAL,               /* Resolved to an internal IR entity definition/declaration */
+    RES_EXTERNAL                /* Checked: no internal provider found (confirmed external/unresolved) */
+} ResolutionState;
+
 typedef enum {        
   IR_EDGE_INVALID= 0,
   IR_EDGE_CALL,

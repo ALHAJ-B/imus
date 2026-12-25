@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 
 #define EXPORT_PATH_MAX 2048
+#define EXPORT_IO_BUF_SIZE (64U * 1024U)
+#define EXPORT_SNIPPET_MAX_BYTES 2047U
 
 AnalysisExportOptions analysis_export_default_options(void) {
     AnalysisExportOptions opts = {
@@ -25,31 +27,52 @@ AnalysisExportOptions analysis_export_default_options(void) {
  * JSON & Enum String Helpers
  * ============================================================================ */
 
-static void write_json_string(FILE* out, const char* value) {
+static void write_json_string_n(FILE* out, const char* value, size_t len) {
     if (value == NULL) {
         fputs("null", out);
         return;
     }
     fputc('"', out);
-    for (const unsigned char* p = (const unsigned char*)value; *p != '\0'; p++) {
-        switch (*p) {
-            case '"': fputs("\\\"", out); break;
-            case '\\': fputs("\\\\", out); break;
-            case '\b': fputs("\\b", out); break;
-            case '\f': fputs("\\f", out); break;
-            case '\n': fputs("\\n", out); break;
-            case '\r': fputs("\\r", out); break;
-            case '\t': fputs("\\t", out); break;
+    const unsigned char* p = (const unsigned char*)value;
+    const unsigned char* end = p + len;
+    const unsigned char* run_start = p;
+
+    while (p < end) {
+        unsigned char c = *p;
+        if (c >= 0x20 && c != '"' && c != '\\') {
+            p++;
+            continue;
+        }
+        if (p > run_start) {
+            fwrite(run_start, 1, (size_t)(p - run_start), out);
+        }
+        switch (c) {
+            case '"':  fwrite("\\\"", 1, 2, out); break;
+            case '\\': fwrite("\\\\", 1, 2, out); break;
+            case '\b': fwrite("\\b", 1, 2, out); break;
+            case '\f': fwrite("\\f", 1, 2, out); break;
+            case '\n': fwrite("\\n", 1, 2, out); break;
+            case '\r': fwrite("\\r", 1, 2, out); break;
+            case '\t': fwrite("\\t", 1, 2, out); break;
             default:
-                if (*p < 0x20) {
-                    fprintf(out, "\\u%04x", (unsigned)*p);
-                } else {
-                    fputc((int)*p, out);
-                }
+                fprintf(out, "\\u%04x", (unsigned)c);
                 break;
         }
+        p++;
+        run_start = p;
+    }
+    if (p > run_start) {
+        fwrite(run_start, 1, (size_t)(p - run_start), out);
     }
     fputc('"', out);
+}
+
+static void write_json_string(FILE* out, const char* value) {
+    if (value == NULL) {
+        fputs("null", out);
+        return;
+    }
+    write_json_string_n(out, value, strlen(value));
 }
 
 static const char* provenance_name(IRProvenance prov) {
@@ -279,11 +302,162 @@ static void write_source_range_val(FILE* out, SourceRange range) {
     );
 }
 
-static void write_source_text_for_range(FILE* out, const IR* ir, SourceRange range) {
+/* ============================================================================
+ * Read-Once Source File Cache with O(1) Line-Offset Table of Contents
+ * ============================================================================ */
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t* line_offsets; /* line_count + 1 entries: line L (1-based) spans [line_offsets[L-1], line_offsets[L]) */
+    size_t line_count;
+    bool loaded;
+    bool open_failed;
+} SourceFileEntry;
+
+typedef struct {
+    SourceFileEntry* entries; /* Indexed by FileID (1 .. capacity - 1) */
+    size_t capacity;
+} SourceFileCache;
+
+static int source_file_cache_init(SourceFileCache* cache, size_t max_file_id) {
+    cache->entries = NULL;
+    cache->capacity = 0;
+    size_t cap = max_file_id + 1;
+    cache->entries = (SourceFileEntry*)calloc(cap, sizeof(SourceFileEntry));
+    if (cache->entries == NULL) {
+        return -1;
+    }
+    cache->capacity = cap;
+    return 0;
+}
+
+static void source_file_cache_destroy(SourceFileCache* cache) {
+    if (cache == NULL) return;
+    if (cache->entries != NULL) {
+        for (size_t i = 0; i < cache->capacity; i++) {
+            free(cache->entries[i].data);
+            free(cache->entries[i].line_offsets);
+        }
+        free(cache->entries);
+    }
+    cache->entries = NULL;
+    cache->capacity = 0;
+}
+
+static const SourceFileEntry* source_file_cache_get(
+    SourceFileCache* cache,
+    const IR* ir,
+    FileID fid
+) {
+    if (cache == NULL || cache->entries == NULL ||
+        fid == IR_INVALID_FILE_ID || (size_t)fid >= cache->capacity) {
+        return NULL;
+    }
+
+    SourceFileEntry* entry = &cache->entries[fid];
+    if (entry->loaded) {
+        return entry->open_failed ? NULL : entry;
+    }
+    entry->loaded = true;
+
+    const char* path = ir_get_file_path(ir, fid);
+    FILE* fp = path != NULL ? fopen(path, "rb") : NULL;
+    if (fp == NULL) {
+        entry->open_failed = true;
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        entry->open_failed = true;
+        return NULL;
+    }
+    long sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        entry->open_failed = true;
+        return NULL;
+    }
+
+    size_t file_len = (size_t)sz;
+    char* buf = (char*)malloc(file_len + 1);
+    if (buf == NULL) {
+        fclose(fp);
+        entry->open_failed = true;
+        return NULL;
+    }
+    size_t nread = file_len > 0 ? fread(buf, 1, file_len, fp) : 0;
+    fclose(fp);
+    buf[nread] = '\0';
+
+    /* Build line_offsets[] table of contents in one single linear pass */
+    size_t nl_count = 0;
+    for (size_t i = 0; i < nread; i++) {
+        if (buf[i] == '\n') nl_count++;
+    }
+    size_t line_count = (nread == 0)
+        ? 0
+        : (buf[nread - 1] == '\n' ? nl_count : nl_count + 1);
+
+    size_t* offsets = (size_t*)malloc((line_count + 1) * sizeof(size_t));
+    if (offsets == NULL) {
+        free(buf);
+        entry->open_failed = true;
+        return NULL;
+    }
+
+    size_t cur_line = 0;
+    offsets[0] = 0;
+    for (size_t i = 0; i < nread; i++) {
+        if (buf[i] == '\n') {
+            cur_line++;
+            offsets[cur_line] = i + 1;
+        }
+    }
+    offsets[line_count] = nread;
+
+    entry->data = buf;
+    entry->len = nread;
+    entry->line_offsets = offsets;
+    entry->line_count = line_count;
+    return entry;
+}
+
+static void write_source_text_for_range(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    SourceRange range
+) {
     if (range.file_id == IR_INVALID_FILE_ID || range.start_line == 0 || range.end_line < range.start_line) {
         fputs("null", out);
         return;
     }
+
+    if (cache != NULL) {
+        const SourceFileEntry* entry = source_file_cache_get(cache, ir, range.file_id);
+        if (entry == NULL || entry->line_count == 0 || (size_t)range.start_line > entry->line_count) {
+            fputs("null", out);
+            return;
+        }
+        size_t start_off = entry->line_offsets[range.start_line - 1];
+        size_t clamped_end_line = (size_t)range.end_line <= entry->line_count
+            ? (size_t)range.end_line
+            : entry->line_count;
+        size_t end_off = entry->line_offsets[clamped_end_line];
+        if (end_off <= start_off) {
+            fputs("null", out);
+            return;
+        }
+        size_t slice_len = end_off - start_off;
+        if (slice_len > EXPORT_SNIPPET_MAX_BYTES) {
+            slice_len = EXPORT_SNIPPET_MAX_BYTES;
+        }
+        write_json_string_n(out, entry->data + start_off, slice_len);
+        return;
+    }
+
+    /* Fallback for standalone analysis_write_function_bundle_json() calls without a shared cache */
     const char* path = ir_get_file_path(ir, range.file_id);
     FILE* source = path != NULL ? fopen(path, "r") : NULL;
     if (source == NULL) {
@@ -1399,7 +1573,13 @@ static void write_function_group_node(
     fputc('}', out);
 }
 
-static void write_bundle_cfg(FILE* out, const IR* ir, const CFG* cfg, const DFG* dfg) {
+static void write_bundle_cfg(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    const CFG* cfg,
+    const DFG* dfg
+) {
     bool has_unresolved_edge = false;
     for (size_t i = 0; i < cfg->edge_count; i++) {
         if (cfg->edges[i].target == BB_INVALID_ID) {
@@ -1470,7 +1650,7 @@ static void write_bundle_cfg(FILE* out, const IR* ir, const CFG* cfg, const DFG*
         fputs("],\"source_range\":", out);
         write_source_range_val(out, block_range);
         fputs(",\"source_text\":", out);
-        write_source_text_for_range(out, ir, block_range);
+        write_source_text_for_range(out, ir, cache, block_range);
         fputc('}', out);
     }
 
@@ -1508,7 +1688,12 @@ static void write_bundle_cfg(FILE* out, const IR* ir, const CFG* cfg, const DFG*
     fputs("]}", out);
 }
 
-static void write_bundle_dfg(FILE* out, const IR* ir, const DFG* dfg) {
+static void write_bundle_dfg(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    const DFG* dfg
+) {
     uint32_t group_id = (uint32_t)dfg->node_count + 1;
     fprintf(out, "{\"graph_kind\":\"DFG\",\"status\":\"%s\",\"entities\":[", dfg_status_name(dfg->status));
     write_function_group_node(out, group_id, ir, dfg->function_id);
@@ -1549,7 +1734,7 @@ static void write_bundle_dfg(FILE* out, const IR* ir, const DFG* dfg) {
         if (origin != NULL) write_source_range_val(out, origin->source_range);
         else fputs("null", out);
         fputs(",\"source_text\":", out);
-        if (origin != NULL) write_source_text_for_range(out, ir, origin->source_range);
+        if (origin != NULL) write_source_text_for_range(out, ir, cache, origin->source_range);
         else fputs("null", out);
         fputc('}', out);
     }
@@ -1612,7 +1797,12 @@ static void write_pdg_node_label(FILE* out, const IR* ir, const PDGNode* node) {
     write_json_string(out, name);
 }
 
-static void write_bundle_pdg(FILE* out, const IR* ir, const PDG* pdg) {
+static void write_bundle_pdg(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    const PDG* pdg
+) {
     uint32_t group_id = (uint32_t)pdg->node_count + 1;
     fprintf(out, "{\"graph_kind\":\"PDG\",\"status\":\"%s\",\"entities\":[", pdg_status_name(pdg->status));
     write_function_group_node(out, group_id, ir, pdg->function_id);
@@ -1652,7 +1842,7 @@ static void write_bundle_pdg(FILE* out, const IR* ir, const PDG* pdg) {
         if (origin != NULL) write_source_range_val(out, origin->source_range);
         else fputs("null", out);
         fputs(",\"source_text\":", out);
-        if (origin != NULL) write_source_text_for_range(out, ir, origin->source_range);
+        if (origin != NULL) write_source_text_for_range(out, ir, cache, origin->source_range);
         else fputs("null", out);
         fputc('}', out);
     }
@@ -1686,9 +1876,10 @@ static void write_bundle_pdg(FILE* out, const IR* ir, const PDG* pdg) {
     fputs("]}", out);
 }
 
-int analysis_write_function_bundle_json(
+static int analysis_write_function_bundle_json_cached(
     FILE* output,
     const IR* ir,
+    SourceFileCache* cache,
     EntityID function_id,
     const CFG* cfg,
     const DFG* dfg,
@@ -1831,23 +2022,34 @@ int analysis_write_function_bundle_json(
     bool first_graph = true;
     if (cfg != NULL) {
         fputs("\"CFG\":", output);
-        write_bundle_cfg(output, ir, cfg, dfg);
+        write_bundle_cfg(output, ir, cache, cfg, dfg);
         first_graph = false;
     }
     if (dfg != NULL) {
         if (!first_graph) fputc(',', output);
         fputs("\"DFG\":", output);
-        write_bundle_dfg(output, ir, dfg);
+        write_bundle_dfg(output, ir, cache, dfg);
         first_graph = false;
     }
     if (pdg != NULL) {
         if (!first_graph) fputc(',', output);
         fputs("\"PDG\":", output);
-        write_bundle_pdg(output, ir, pdg);
+        write_bundle_pdg(output, ir, cache, pdg);
         first_graph = false;
     }
     fputs("}}\n", output);
     return ferror(output) ? -1 : 0;
+}
+
+int analysis_write_function_bundle_json(
+    FILE* output,
+    const IR* ir,
+    EntityID function_id,
+    const CFG* cfg,
+    const DFG* dfg,
+    const PDG* pdg
+) {
+    return analysis_write_function_bundle_json_cached(output, ir, NULL, function_id, cfg, dfg, pdg);
 }
 
 /* ============================================================================
@@ -1904,16 +2106,28 @@ int analysis_export_directory(
         return -1;
     }
 
+    char* io_buf = (char*)malloc(EXPORT_IO_BUF_SIZE);
+
     FILE* index_fp = fopen(index_path, "w");
     if (index_fp == NULL) {
+        free(io_buf);
         return -1;
+    }
+    if (io_buf != NULL) {
+        (void)setvbuf(index_fp, io_buf, _IOFBF, EXPORT_IO_BUF_SIZE);
     }
     int idx_rc = analysis_write_project_index_json(
         index_fp, ir, tus, cfgs, dfgs, pdgs, pdg_count, options
     );
     if (fclose(index_fp) != 0 || idx_rc != 0) {
+        free(io_buf);
         return -1;
     }
+
+    SourceFileCache src_cache = {0};
+    SourceFileCache* cache_ptr = source_file_cache_init(&src_cache, ir_file_count(ir)) == 0
+        ? &src_cache
+        : NULL;
 
     size_t entity_count = ir_entity_count(ir);
     for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
@@ -1937,17 +2151,28 @@ int analysis_export_directory(
             eid
         );
         if (blen < 0 || (size_t)blen >= sizeof(bundle_path)) {
+            source_file_cache_destroy(&src_cache);
+            free(io_buf);
             return -1;
         }
         FILE* bfp = fopen(bundle_path, "w");
         if (bfp == NULL) {
+            source_file_cache_destroy(&src_cache);
+            free(io_buf);
             return -1;
         }
-        int brc = analysis_write_function_bundle_json(bfp, ir, eid, cfg, dfg, pdg);
+        if (io_buf != NULL) {
+            (void)setvbuf(bfp, io_buf, _IOFBF, EXPORT_IO_BUF_SIZE);
+        }
+        int brc = analysis_write_function_bundle_json_cached(bfp, ir, cache_ptr, eid, cfg, dfg, pdg);
         if (fclose(bfp) != 0 || brc != 0) {
+            source_file_cache_destroy(&src_cache);
+            free(io_buf);
             return -1;
         }
     }
 
+    source_file_cache_destroy(&src_cache);
+    free(io_buf);
     return 0;
 }

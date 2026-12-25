@@ -20,15 +20,31 @@ typedef struct{
 
 } CLIConfig;
 
+typedef struct {
+  const char* input_path;
+  int port;
+  bool no_open;
+  bool quiet;
+} VisualizeConfig;
+
 void init_default_config(CLIConfig* configuration);
 
+void init_default_visualize_config(VisualizeConfig* configuration);
+
 int run_analysis_pipeline(CLIConfig* configuration);
+
+int run_visualize_command(const VisualizeConfig* configuration);
 
 void print_global_help(void);
 
 void print_analysis_help(void);
 
+void print_visualize_help(void);
+
 int handle_analysis_cmd(int argc, char* argv[]);
 
+int handle_visualize_cmd(int argc, char* argv[]);
+
+int imus_cli_main(int argc, char* argv[]);
 
 #endif

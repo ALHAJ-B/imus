@@ -208,8 +208,10 @@ int ir_reconcile_symbols_ex(
             e->type == IR_TYPE_ENUM_DEF ||
             (e->type == IR_TYPE_GLOBAL_VARIABLE && e->storage_class != IR_STORAGE_EXTERN)) {
             e->definition_id = e->id;
+            e->resolution_state = RES_INTERNAL;
         } else if (is_reconcilable_declaration(e)) {
             e->definition_id = IR_INVALID_ID;
+            e->resolution_state = RES_UNCHECKED;
         }
     }
 
@@ -280,7 +282,10 @@ int ir_reconcile_symbols_ex(
         /* Only bind when there is a single unambiguous definition */
         if (match_count == 1 && matched_def_id != IR_INVALID_ID) {
             decl->definition_id = matched_def_id;
+            decl->resolution_state = RES_INTERNAL;
             reconciled_count++;
+        } else {
+            decl->resolution_state = RES_EXTERNAL;
         }
     }
 
@@ -517,6 +522,7 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
         }
 
         call_ent->definition_id = IR_INVALID_ID;
+        call_ent->resolution_state = RES_EXTERNAL;
 
         /* Indirect calls (NULL callee name) remain unresolved without inventing definitions */
         if (call_ent->name == NULL || call_ent->name[0] == '\0') {
@@ -539,6 +545,7 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
         }
 
         call_ent->definition_id = callee_def_id;
+        call_ent->resolution_state = RES_INTERNAL;
 
         if (!has_matching_call_edge(caller_fn, callee_def_id, call_ent->source_range)) {
             IREdge edge = {
@@ -742,7 +749,11 @@ int ir_resolve_references(IR* ir, const TUTable* tu_table) {
         EntityID target_id = resolve_reference_in_ir(ir, tu_table, ent);
         if (target_id != IR_INVALID_ID) {
             ent->definition_id = target_id;
+            ent->resolution_state = RES_INTERNAL;
             resolved_count++;
+        } else {
+            ent->definition_id = IR_INVALID_ID;
+            ent->resolution_state = RES_EXTERNAL;
         }
     }
 

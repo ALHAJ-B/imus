@@ -47,7 +47,13 @@ const app = {
   /* Active rendered graph model */
   renderedGraph: null,        /* { nodes: Map, edges: Map, rawNodes: [], rawEdges: [] } */
   nodeElements: new Map(),
+  edgeElements: new Map(),    /* Map<edgeId, { paths: [], labels: [] }> */
+  outgoingAdj: new Map(),     /* Map<nodeId, Edge[]> */
+  incomingAdj: new Map(),     /* Map<nodeId, Edge[]> */
   nodePositions: new Map(),
+  pinnedNodeId: null,         /* Click-pinned node ID for transitive focus highlight */
+  hoveredNodeId: null,        /* Hover-preview node ID (ignored while pinnedNodeId is set) */
+  didDrag: false,
   transform: { x: 0, y: 0, scale: 1 },
   panStart: null
 };
@@ -889,6 +895,101 @@ function applyEdgeFilter() {
     const show = val === "all" || lbl.dataset.cat === val;
     lbl.style.display = show ? "" : "none";
   }
+  applyFocusHighlight();
+}
+
+/* ============================================================================
+ * Transitive Dependency Focus / Dim Highlight (Hover Preview + Click Pin)
+ * ============================================================================ */
+
+function computeTransitiveChain(originId) {
+  const activeFilter = edgeFilter.value;
+  const edgeVisible = e => activeFilter === "all" || edgeCategory(e.kind) === activeFilter;
+
+  const activeNodes = new Set([originId]);
+  const activeEdges = new Set();
+
+  /* Upstream BFS: all transitive ancestors feeding into originId */
+  const upQueue = [originId];
+  const seenUp = new Set([originId]);
+  while (upQueue.length > 0) {
+    const cur = upQueue.shift();
+    for (const e of app.incomingAdj.get(cur) || []) {
+      if (!edgeVisible(e)) continue;
+      activeEdges.add(e.id);
+      const src = String(e.source_id);
+      activeNodes.add(src);
+      if (!seenUp.has(src)) {
+        seenUp.add(src);
+        upQueue.push(src);
+      }
+    }
+  }
+
+  /* Downstream BFS: all transitive descendants reachable from originId */
+  const downQueue = [originId];
+  const seenDown = new Set([originId]);
+  while (downQueue.length > 0) {
+    const cur = downQueue.shift();
+    for (const e of app.outgoingAdj.get(cur) || []) {
+      if (!edgeVisible(e)) continue;
+      activeEdges.add(e.id);
+      const dst = String(e.target_id);
+      activeNodes.add(dst);
+      if (!seenDown.has(dst)) {
+        seenDown.add(dst);
+        downQueue.push(dst);
+      }
+    }
+  }
+
+  /* Keep enclosing compound group containers bright if any child node is active */
+  if (app.renderedGraph) {
+    for (const nid of [...activeNodes]) {
+      const node = app.renderedGraph.nodes.get(nid);
+      if (node?.parentId) activeNodes.add(String(node.parentId));
+    }
+  }
+
+  return { activeNodes, activeEdges };
+}
+
+function applyFocusHighlight() {
+  for (const el of app.nodeElements.values()) {
+    el.classList.remove("focus-active", "focus-origin");
+  }
+  for (const rec of app.edgeElements.values()) {
+    for (const p of rec.paths) p.classList.remove("focus-active");
+    for (const l of rec.labels) l.classList.remove("focus-active");
+  }
+
+  const focusId = app.pinnedNodeId ?? app.hoveredNodeId;
+  if (!focusId || !app.renderedGraph?.nodes.has(String(focusId))) {
+    viewport.classList.remove("has-focus");
+    return;
+  }
+
+  const { activeNodes, activeEdges } = computeTransitiveChain(String(focusId));
+  viewport.classList.add("has-focus");
+
+  for (const nid of activeNodes) {
+    app.nodeElements.get(nid)?.classList.add("focus-active");
+  }
+  app.nodeElements.get(String(focusId))?.classList.add("focus-origin");
+
+  for (const eid of activeEdges) {
+    const rec = app.edgeElements.get(eid);
+    if (!rec) continue;
+    for (const p of rec.paths) p.classList.add("focus-active");
+    for (const l of rec.labels) l.classList.add("focus-active");
+  }
+}
+
+function clearPinnedFocus() {
+  app.pinnedNodeId = null;
+  app.view.selectedNodeId = null;
+  for (const el of app.nodeElements.values()) el.classList.remove("selected");
+  applyFocusHighlight();
 }
 
 async function renderGraphModel(model, preserveTransform = null) {
@@ -897,8 +998,14 @@ async function renderGraphModel(model, preserveTransform = null) {
   }
 
   viewport.replaceChildren();
+  viewport.classList.remove("has-focus");
   app.nodeElements.clear();
+  app.edgeElements.clear();
+  app.outgoingAdj.clear();
+  app.incomingAdj.clear();
   app.nodePositions.clear();
+  app.pinnedNodeId = null;
+  app.hoveredNodeId = null;
 
   const groups = model.groups || [];
   const nodes = model.nodes || [];
@@ -1007,6 +1114,14 @@ async function renderGraphModel(model, preserveTransform = null) {
     ...nodes.map(n => [n.id, n])
   ]);
   const edgeById = new Map(validEdges.map(e => [e.id, e]));
+  for (const e of validEdges) {
+    const src = String(e.source_id);
+    const dst = String(e.target_id);
+    if (!app.outgoingAdj.has(src)) app.outgoingAdj.set(src, []);
+    app.outgoingAdj.get(src).push(e);
+    if (!app.incomingAdj.has(dst)) app.incomingAdj.set(dst, []);
+    app.incomingAdj.get(dst).push(e);
+  }
   app.renderedGraph = { nodes: nodeById, edges: edgeById, rawNodes: nodes, rawEdges: validEdges, groups };
 
   /* 1. Draw compound group containers first */
@@ -1024,9 +1139,23 @@ async function renderGraphModel(model, preserveTransform = null) {
     const sub = svg("text", { x: 14, y: 34, class: "group-sub" });
     sub.textContent = g.subtitle || "";
     gEl.appendChild(sub);
+    gEl.addEventListener("mouseenter", () => {
+      app.hoveredNodeId = String(g.id);
+      if (!app.pinnedNodeId) applyFocusHighlight();
+    });
+    gEl.addEventListener("mouseleave", () => {
+      if (app.hoveredNodeId === String(g.id)) {
+        app.hoveredNodeId = null;
+        if (!app.pinnedNodeId) applyFocusHighlight();
+      }
+    });
     gEl.addEventListener("click", ev => {
       ev.stopPropagation();
-      inspectGraphItem(g);
+      if (app.pinnedNodeId === String(g.id)) {
+        clearPinnedFocus();
+      } else {
+        inspectGraphItem(g);
+      }
     });
     viewport.appendChild(gEl);
     app.nodeElements.set(g.id, gEl);
@@ -1063,9 +1192,23 @@ async function renderGraphModel(model, preserveTransform = null) {
     tip.textContent = `${n.title}\n${n.badge || ""}\n${n.subtitle || ""}`;
     gEl.appendChild(tip);
 
+    gEl.addEventListener("mouseenter", () => {
+      app.hoveredNodeId = String(n.id);
+      if (!app.pinnedNodeId) applyFocusHighlight();
+    });
+    gEl.addEventListener("mouseleave", () => {
+      if (app.hoveredNodeId === String(n.id)) {
+        app.hoveredNodeId = null;
+        if (!app.pinnedNodeId) applyFocusHighlight();
+      }
+    });
     gEl.addEventListener("click", ev => {
       ev.stopPropagation();
-      inspectGraphItem(n);
+      if (app.pinnedNodeId === String(n.id)) {
+        clearPinnedFocus();
+      } else {
+        inspectGraphItem(n);
+      }
     });
     gEl.addEventListener("dblclick", ev => {
       ev.stopPropagation();
@@ -1095,6 +1238,11 @@ async function renderGraphModel(model, preserveTransform = null) {
         }
       }
       const cat = edgeCategory(edge.kind);
+      let edgeRec = app.edgeElements.get(edge.id);
+      if (!edgeRec) {
+        edgeRec = { paths: [], labels: [] };
+        app.edgeElements.set(edge.id, edgeRec);
+      }
       for (const sec of le.sections || []) {
         const pts = [sec.startPoint, ...(sectionBends(sec)), sec.endPoint];
         const d = pts.map((p, idx) => `${idx ? "L" : "M"} ${ex + p.x} ${ey + p.y}`).join(" ");
@@ -1108,6 +1256,7 @@ async function renderGraphModel(model, preserveTransform = null) {
           inspectEdge(edge);
         });
         viewport.appendChild(path);
+        edgeRec.paths.push(path);
 
         if (edge.label) {
           const mid = pts[Math.floor(pts.length / 2)];
@@ -1119,6 +1268,7 @@ async function renderGraphModel(model, preserveTransform = null) {
           });
           lbl.textContent = edge.label;
           viewport.appendChild(lbl);
+          edgeRec.labels.push(lbl);
         }
       }
     }
@@ -1261,8 +1411,10 @@ function inspectEdge(edge) {
 
 function inspectGraphItem(item, focus = false) {
   app.view.selectedNodeId = item.id;
+  app.pinnedNodeId = String(item.id);
   for (const el of app.nodeElements.values()) el.classList.remove("selected");
   app.nodeElements.get(String(item.id))?.classList.add("selected");
+  applyFocusHighlight();
   if (focus) centerOnNode(item.id);
 
   inspector.replaceChildren();
@@ -1915,6 +2067,8 @@ window.addEventListener("keydown", ev => {
     ev.preventDefault();
     const prev = app.history.pop();
     if (prev) navigateTo(prev.view, false, prev);
+  } else if (ev.key === "Escape" && app.pinnedNodeId != null) {
+    clearPinnedFocus();
   }
 });
 
@@ -1966,9 +2120,18 @@ canvas.addEventListener("wheel", ev => {
 
 canvas.addEventListener("pointerdown", ev => {
   if (ev.target.closest(".node, .edge, .group-node, #graph-legend")) return;
+  app.didDrag = false;
   app.panStart = { x: ev.clientX, y: ev.clientY, tx: app.transform.x, ty: app.transform.y };
   canvas.classList.add("dragging");
   canvas.setPointerCapture(ev.pointerId);
+});
+
+canvas.addEventListener("click", ev => {
+  if (ev.target.closest(".node, .edge, .group-node, #graph-legend")) return;
+  if (!app.didDrag && app.pinnedNodeId != null) {
+    clearPinnedFocus();
+  }
+  app.didDrag = false;
 });
 
 const legendEl = document.getElementById("graph-legend");
@@ -1984,8 +2147,11 @@ if (legendToggle && legendEl) {
 
 canvas.addEventListener("pointermove", ev => {
   if (!app.panStart) return;
-  app.transform.x = app.panStart.tx + ev.clientX - app.panStart.x;
-  app.transform.y = app.panStart.ty + ev.clientY - app.panStart.y;
+  const dx = ev.clientX - app.panStart.x;
+  const dy = ev.clientY - app.panStart.y;
+  if (Math.abs(dx) > 4 || Math.abs(dy) > 4) app.didDrag = true;
+  app.transform.x = app.panStart.tx + dx;
+  app.transform.y = app.panStart.ty + dy;
   setTransform();
 });
 

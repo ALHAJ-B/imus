@@ -349,7 +349,11 @@ static void write_json_escaped(FILE* out, const char* s) {
 typedef struct {
     const char* path;
     double wall_ms;
+    double libclang_parse_ms;
+    double libclang_dispose_ms;
+    double imus_extract_ms;
     size_t entities_added;
+    bool is_header;
     bool ok;
 } FileTiming;
 
@@ -381,6 +385,18 @@ static int cmp_fn_timing_desc(const void* a, const void* b) {
 typedef struct {
     double discover_ms;
     double parse_ms;
+    double parse_libclang_ms;
+    double parse_libclang_phases1_7_ms;
+    double parse_libclang_dispose_ms;
+    double parse_imus_extract_ms;
+    double parse_imus_ast_walk_ms;
+    double parse_merge_ms;
+    double parse_headers_ms;
+    double parse_headers_libclang_ms;
+    double parse_headers_extract_ms;
+    double parse_sources_ms;
+    double parse_sources_libclang_ms;
+    double parse_sources_extract_ms;
     double include_res_ms;
     double reconcile_sym_ms;
     double resolve_calls_ms;
@@ -402,6 +418,9 @@ typedef struct {
     size_t files_ingested;
     size_t files_failed;
     size_t tu_count;
+    size_t clang_tus_parsed;
+    size_t clang_orphan_headers;
+    size_t clang_workers;
     bool complete;
 
     size_t ir_entities;
@@ -466,6 +485,18 @@ static void accumulate_min_max_mean(
 
         ACC_FIELD(discover_ms);
         ACC_FIELD(parse_ms);
+        ACC_FIELD(parse_libclang_ms);
+        ACC_FIELD(parse_libclang_phases1_7_ms);
+        ACC_FIELD(parse_libclang_dispose_ms);
+        ACC_FIELD(parse_imus_extract_ms);
+        ACC_FIELD(parse_imus_ast_walk_ms);
+        ACC_FIELD(parse_merge_ms);
+        ACC_FIELD(parse_headers_ms);
+        ACC_FIELD(parse_headers_libclang_ms);
+        ACC_FIELD(parse_headers_extract_ms);
+        ACC_FIELD(parse_sources_ms);
+        ACC_FIELD(parse_sources_libclang_ms);
+        ACC_FIELD(parse_sources_extract_ms);
         ACC_FIELD(include_res_ms);
         ACC_FIELD(reconcile_sym_ms);
         ACC_FIELD(resolve_calls_ms);
@@ -543,67 +574,158 @@ static int run_frontend_benchmark(
         IRProvenance prov = (frontend == FRONTEND_CLANG) ? IR_PROV_CLANG : IR_PROV_TREE_SITTER;
         size_t ingested = 0, failed = 0, hdrs = 0, srcs = 0;
 
+        double parse_libclang_phases1_7_ms = 0.0;
+        double parse_libclang_dispose_ms = 0.0;
+        double parse_imus_ast_walk_ms = 0.0;
+        double parse_imus_extract_ms = 0.0;
+        double parse_merge_ms = 0.0;
+        double parse_headers_ms = 0.0;
+        double parse_headers_libclang_ms = 0.0;
+        double parse_headers_extract_ms = 0.0;
+        double parse_sources_ms = 0.0;
+        double parse_sources_libclang_ms = 0.0;
+        double parse_sources_extract_ms = 0.0;
+        size_t clang_tus_parsed = 0;
+        size_t clang_orphan_headers = 0;
+        size_t clang_workers = 0;
+
         t0 = bench_wall_ns();
-        for (size_t i = 0; i < files.count; i++) {
-            if (is_hdr_file(files.paths[i])) hdrs++; else srcs++;
-            uint64_t tf0 = bench_wall_ns();
-            FileID fid = ir_register_file(ir, files.paths[i]);
-            size_t before = ir_entity_count(ir);
-            int rc = -1;
-            if (frontend == FRONTEND_CLANG) {
-                rc = parse_c_clang(ir, fid, files.paths[i], clang_args, num_clang_args);
+        if (frontend == FRONTEND_CLANG) {
+            FileID* fids = (FileID*)calloc(files.count, sizeof(FileID));
+            ClangBatchFileReport* reports = (ClangBatchFileReport*)calloc(files.count, sizeof(ClangBatchFileReport));
+            for (size_t i = 0; i < files.count; i++) {
+                if (is_hdr_file(files.paths[i])) hdrs++; else srcs++;
+                fids[i] = ir_register_file(ir, files.paths[i]);
+            }
+            ClangBatchTimings bt = {0};
+            int brc = parse_c_clang_batch(
+                ir,
+                tus,
+                fids,
+                (const char* const*)files.paths,
+                files.count,
+                clang_args,
+                num_clang_args,
+                0,
+                reports,
+                &bt
+            );
+            if (brc == 0) {
+                ingested = bt.files_ingested;
+                failed = bt.files_failed;
+                clang_tus_parsed = bt.tus_parsed;
+                clang_orphan_headers = bt.orphan_headers;
+                clang_workers = bt.worker_threads;
+                parse_libclang_phases1_7_ms = (double)bt.libclang_parse_ns / 1e6;
+                parse_libclang_dispose_ms = (double)bt.libclang_dispose_ns / 1e6;
+                parse_imus_ast_walk_ms = (double)bt.imus_extract_ns / 1e6;
+                parse_merge_ms = (double)bt.merge_ns / 1e6;
+                parse_imus_extract_ms = parse_imus_ast_walk_ms + parse_merge_ms;
+
+                for (size_t i = 0; i < files.count; i++) {
+                    double f_lc_p = (double)reports[i].timings.libclang_parse_ns / 1e6;
+                    double f_lc_d = (double)reports[i].timings.libclang_dispose_ns / 1e6;
+                    double f_ext = (double)reports[i].timings.imus_extract_ns / 1e6;
+                    double f_tot = f_lc_p + f_lc_d + f_ext;
+                    if (reports[i].is_header) {
+                        parse_headers_ms += f_tot;
+                        parse_headers_libclang_ms += f_lc_p + f_lc_d;
+                        parse_headers_extract_ms += f_ext;
+                    } else {
+                        parse_sources_ms += f_tot;
+                        parse_sources_libclang_ms += f_lc_p + f_lc_d;
+                        parse_sources_extract_ms += f_ext;
+                    }
+                    file_timings[i] = (FileTiming){
+                        .path = files.paths[i],
+                        .wall_ms = f_tot,
+                        .libclang_parse_ms = f_lc_p,
+                        .libclang_dispose_ms = f_lc_d,
+                        .imus_extract_ms = f_ext,
+                        .entities_added = reports[i].entities_added,
+                        .is_header = reports[i].is_header,
+                        .ok = reports[i].ok
+                    };
+                }
             } else {
+                failed = files.count;
+            }
+            free(reports);
+            free(fids);
+        } else {
+            for (size_t i = 0; i < files.count; i++) {
+                bool is_hdr = is_hdr_file(files.paths[i]);
+                if (is_hdr) hdrs++; else srcs++;
+                uint64_t tf0 = bench_wall_ns();
+                FileID fid = ir_register_file(ir, files.paths[i]);
+                size_t before = ir_entity_count(ir);
+                int rc = -1;
 #ifdef IMUS_NO_TREESITTER
                 rc = -1;
 #else
                 rc = parse_c_treesitter_file(ir, fid, files.paths[i]);
 #endif
-            }
-            size_t after = ir_entity_count(ir);
+                size_t after = ir_entity_count(ir);
 
-            bool ok = (fid != IR_INVALID_FILE_ID && rc == 0);
-            bool found_tu = false;
-            for (EntityID eid = (EntityID)(before + 1); ok && eid <= after; eid++) {
-                const IREntity* ent = ir_get_entity_const(ir, eid);
-                if (ent != NULL &&
-                    ent->type == IR_TYPE_TRANSLATION_UNIT &&
-                    ent->source_range.file_id == fid) {
-                    found_tu = true;
-                    if (ent->status != IR_STATUS_VALID) ok = false;
+                bool ok = (fid != IR_INVALID_FILE_ID && rc == 0);
+                bool found_tu = false;
+                for (EntityID eid = (EntityID)(before + 1); ok && eid <= after; eid++) {
+                    const IREntity* ent = ir_get_entity_const(ir, eid);
+                    if (ent != NULL &&
+                        ent->type == IR_TYPE_TRANSLATION_UNIT &&
+                        ent->source_range.file_id == fid) {
+                        found_tu = true;
+                        if (ent->status != IR_STATUS_VALID) ok = false;
+                    }
                 }
-            }
-            if (!found_tu) ok = false;
+                if (!found_tu) ok = false;
 
-            if (ok && is_c_file(files.paths[i])) {
-                TranslationUnitID tuid = tu_table_register(
-                    tus,
-                    fid,
-                    prov,
-                    clang_args,
-                    num_clang_args > 0 ? (size_t)num_clang_args : 0
-                );
-                if (tuid == TU_INVALID_ID) {
-                    ok = false;
-                } else {
-                    for (EntityID eid = (EntityID)(before + 1); eid <= after; eid++) {
-                        if (ir_get_entity_const(ir, eid) != NULL &&
-                            tu_table_add_entity(tus, tuid, eid) != 0) {
-                            ok = false;
-                            break;
+                if (ok && is_c_file(files.paths[i])) {
+                    TranslationUnitID tuid = tu_table_register(
+                        tus,
+                        fid,
+                        prov,
+                        clang_args,
+                        num_clang_args > 0 ? (size_t)num_clang_args : 0
+                    );
+                    if (tuid == TU_INVALID_ID) {
+                        ok = false;
+                    } else {
+                        for (EntityID eid = (EntityID)(before + 1); eid <= after; eid++) {
+                            if (ir_get_entity_const(ir, eid) != NULL &&
+                                tu_table_add_entity(tus, tuid, eid) != 0) {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            if (ok) ingested++; else failed++;
-            file_timings[i] = (FileTiming){
-                .path = files.paths[i],
-                .wall_ms = (double)(bench_wall_ns() - tf0) / 1e6,
-                .entities_added = after - before,
-                .ok = ok
-            };
+                if (ok) ingested++; else failed++;
+                double f_wall_ms = (double)(bench_wall_ns() - tf0) / 1e6;
+                parse_imus_extract_ms += f_wall_ms;
+                if (is_hdr) {
+                    parse_headers_ms += f_wall_ms;
+                    parse_headers_extract_ms += f_wall_ms;
+                } else {
+                    parse_sources_ms += f_wall_ms;
+                    parse_sources_extract_ms += f_wall_ms;
+                }
+
+                file_timings[i] = (FileTiming){
+                    .path = files.paths[i],
+                    .wall_ms = f_wall_ms,
+                    .libclang_parse_ms = 0.0,
+                    .libclang_dispose_ms = 0.0,
+                    .imus_extract_ms = f_wall_ms,
+                    .entities_added = after - before,
+                    .is_header = is_hdr,
+                    .ok = ok
+                };
+            }
         }
         double parse_ms = (double)(bench_wall_ns() - t0) / 1e6;
+        double parse_libclang_ms = parse_libclang_phases1_7_ms + parse_libclang_dispose_ms;
 
         if (ingested == 0 || (strict_mode && failed > 0)) {
             fprintf(stderr, "%s: ingestion failed (discovered=%zu ingested=%zu failed=%zu)\n",
@@ -785,6 +907,18 @@ static int run_frontend_benchmark(
             timings[iter - warmup_runs] = (PhaseTimings){
                 .discover_ms = discover_ms,
                 .parse_ms = parse_ms,
+                .parse_libclang_ms = parse_libclang_ms,
+                .parse_libclang_phases1_7_ms = parse_libclang_phases1_7_ms,
+                .parse_libclang_dispose_ms = parse_libclang_dispose_ms,
+                .parse_imus_extract_ms = parse_imus_extract_ms,
+                .parse_imus_ast_walk_ms = parse_imus_ast_walk_ms,
+                .parse_merge_ms = parse_merge_ms,
+                .parse_headers_ms = parse_headers_ms,
+                .parse_headers_libclang_ms = parse_headers_libclang_ms,
+                .parse_headers_extract_ms = parse_headers_extract_ms,
+                .parse_sources_ms = parse_sources_ms,
+                .parse_sources_libclang_ms = parse_sources_libclang_ms,
+                .parse_sources_extract_ms = parse_sources_extract_ms,
                 .include_res_ms = include_res_ms,
                 .reconcile_sym_ms = reconcile_sym_ms,
                 .resolve_calls_ms = resolve_calls_ms,
@@ -848,6 +982,9 @@ static int run_frontend_benchmark(
                 .files_ingested = ingested,
                 .files_failed = failed,
                 .tu_count = tu_table_count(tus),
+                .clang_tus_parsed = clang_tus_parsed,
+                .clang_orphan_headers = clang_orphan_headers,
+                .clang_workers = clang_workers,
                 .complete = is_complete,
                 .ir_entities = total_ent,
                 .type_nodes = type_table_count(ir_get_type_table_const(ir)),
@@ -914,6 +1051,27 @@ static int run_frontend_benchmark(
             printf("  %-34s %10s %10s %10s %8s\n", "Phase", "Mean(ms)", "Min(ms)", "Max(ms)", "%Core");
             printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%\n", "1. File Discovery & Sort", mean_t.discover_ms, min_t.discover_ms, max_t.discover_ms, 100.0 * mean_t.discover_ms / denom);
             printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%\n", "2. Frontend Parse & IR/TU", mean_t.parse_ms, min_t.parse_ms, max_t.parse_ms, 100.0 * mean_t.parse_ms / denom);
+            if (frontend == FRONTEND_CLANG) {
+                double work_denom = (mean_t.parse_libclang_ms + mean_t.parse_imus_extract_ms) > 0.0
+                    ? (mean_t.parse_libclang_ms + mean_t.parse_imus_extract_ms) : 1.0;
+                printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%  (%.1f%% of work: Phases 1-7=%.2f ms, dispose=%.2f ms)\n",
+                       "   +- libclang work (all threads)",
+                       mean_t.parse_libclang_ms, min_t.parse_libclang_ms, max_t.parse_libclang_ms,
+                       100.0 * mean_t.parse_libclang_ms / denom,
+                       100.0 * mean_t.parse_libclang_ms / work_denom,
+                       mean_t.parse_libclang_phases1_7_ms, mean_t.parse_libclang_dispose_ms);
+                printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%  (%.1f%% of work: AST walk=%.2f ms, merge=%.2f ms)\n",
+                       "   `- IMUS AST & Merge work",
+                       mean_t.parse_imus_extract_ms, min_t.parse_imus_extract_ms, max_t.parse_imus_extract_ms,
+                       100.0 * mean_t.parse_imus_extract_ms / denom,
+                       100.0 * mean_t.parse_imus_extract_ms / work_denom,
+                       mean_t.parse_imus_ast_walk_ms, mean_t.parse_merge_ms);
+                printf("      [Batch Clang] threads=%zu | TUs parsed=%zu (%zu .c + %zu orphan .h; %zu .h extracted in-TU)\n",
+                       summary.clang_workers, summary.clang_tus_parsed,
+                       summary.sources_count, summary.clang_orphan_headers,
+                       summary.headers_count >= summary.clang_orphan_headers
+                           ? summary.headers_count - summary.clang_orphan_headers : 0);
+            }
             printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%\n", "3. #include Resolution", mean_t.include_res_ms, min_t.include_res_ms, max_t.include_res_ms, 100.0 * mean_t.include_res_ms / denom);
             printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%\n", "4a. Symbol Reconciliation", mean_t.reconcile_sym_ms, min_t.reconcile_sym_ms, max_t.reconcile_sym_ms, 100.0 * mean_t.reconcile_sym_ms / denom);
             printf("  %-34s %10.2f %10.2f %10.2f %7.2f%%\n", "4b. Call-Site Resolution", mean_t.resolve_calls_ms, min_t.resolve_calls_ms, max_t.resolve_calls_ms, 100.0 * mean_t.resolve_calls_ms / denom);
@@ -933,9 +1091,18 @@ static int run_frontend_benchmark(
             size_t top_files = files.count < 10 ? files.count : 10;
             printf("\nTop %zu Slowest Files (%s):\n", top_files, frontend_name);
             for (size_t i = 0; i < top_files; i++) {
-                printf("  %2zu. %-44s %8.2f ms (%zu entities%s)\n",
-                       i + 1, file_timings[i].path, file_timings[i].wall_ms,
-                       file_timings[i].entities_added, file_timings[i].ok ? "" : ", FAILED");
+                if (frontend == FRONTEND_CLANG) {
+                    double lc_ms = file_timings[i].libclang_parse_ms + file_timings[i].libclang_dispose_ms;
+                    printf("  %2zu. %-44s %8.2f ms [libclang=%6.2f ms (p1-7=%6.2f, disp=%4.2f) | extract=%6.2f ms] (%zu entities%s)\n",
+                           i + 1, file_timings[i].path, file_timings[i].wall_ms,
+                           lc_ms, file_timings[i].libclang_parse_ms, file_timings[i].libclang_dispose_ms,
+                           file_timings[i].imus_extract_ms,
+                           file_timings[i].entities_added, file_timings[i].ok ? "" : ", FAILED");
+                } else {
+                    printf("  %2zu. %-44s %8.2f ms (%zu entities%s)\n",
+                           i + 1, file_timings[i].path, file_timings[i].wall_ms,
+                           file_timings[i].entities_added, file_timings[i].ok ? "" : ", FAILED");
+                }
             }
 
             if (fn_count > 0) {
@@ -987,13 +1154,23 @@ static int run_frontend_benchmark(
                         (double)mem_end.peak_bytes / 1048576.0);
                 fprintf(json_out,
                         "      \"mean_ms\": {\n"
-                        "        \"discover\": %.3f, \"parse\": %.3f, \"include_resolve\": %.3f,\n"
+                        "        \"discover\": %.3f, \"parse\": %.3f,\n"
+                        "        \"parse_libclang\": %.3f, \"parse_libclang_phases1_7\": %.3f, \"parse_libclang_dispose\": %.3f,\n"
+                        "        \"parse_imus_extract\": %.3f, \"parse_imus_ast_walk\": %.3f,\n"
+                        "        \"parse_headers\": %.3f, \"parse_headers_libclang\": %.3f, \"parse_headers_extract\": %.3f,\n"
+                        "        \"parse_sources\": %.3f, \"parse_sources_libclang\": %.3f, \"parse_sources_extract\": %.3f,\n"
+                        "        \"include_resolve\": %.3f,\n"
                         "        \"reconcile_symbols\": %.3f, \"resolve_calls\": %.3f, \"resolve_references\": %.3f,\n"
                         "        \"cfg\": %.3f, \"dfg\": %.3f, \"pdg\": %.3f,\n"
                         "        \"export_twotier\": %.3f, \"export_legacy\": %.3f,\n"
                         "        \"total_core_wall\": %.3f, \"total_full_wall\": %.3f, \"total_cpu\": %.3f\n"
                         "      },\n",
-                        mean_t.discover_ms, mean_t.parse_ms, mean_t.include_res_ms,
+                        mean_t.discover_ms, mean_t.parse_ms,
+                        mean_t.parse_libclang_ms, mean_t.parse_libclang_phases1_7_ms, mean_t.parse_libclang_dispose_ms,
+                        mean_t.parse_imus_extract_ms, mean_t.parse_imus_ast_walk_ms,
+                        mean_t.parse_headers_ms, mean_t.parse_headers_libclang_ms, mean_t.parse_headers_extract_ms,
+                        mean_t.parse_sources_ms, mean_t.parse_sources_libclang_ms, mean_t.parse_sources_extract_ms,
+                        mean_t.include_res_ms,
                         mean_t.reconcile_sym_ms, mean_t.resolve_calls_ms, mean_t.resolve_refs_ms,
                         mean_t.cfg_ms, mean_t.dfg_ms, mean_t.pdg_ms,
                         mean_t.export_twotier_ms, mean_t.export_legacy_ms,
@@ -1003,8 +1180,14 @@ static int run_frontend_benchmark(
                 for (size_t i = 0; i < top_files; i++) {
                     fprintf(json_out, "        { \"path\": ");
                     write_json_escaped(json_out, file_timings[i].path);
-                    fprintf(json_out, ", \"wall_ms\": %.3f, \"entities\": %zu }%s\n",
-                            file_timings[i].wall_ms, file_timings[i].entities_added,
+                    fprintf(json_out,
+                            ", \"wall_ms\": %.3f, \"libclang_ms\": %.3f, \"libclang_phases1_7_ms\": %.3f, \"libclang_dispose_ms\": %.3f, \"imus_extract_ms\": %.3f, \"entities\": %zu }%s\n",
+                            file_timings[i].wall_ms,
+                            file_timings[i].libclang_parse_ms + file_timings[i].libclang_dispose_ms,
+                            file_timings[i].libclang_parse_ms,
+                            file_timings[i].libclang_dispose_ms,
+                            file_timings[i].imus_extract_ms,
+                            file_timings[i].entities_added,
                             (i + 1 < top_files) ? "," : "");
                 }
                 fputs("      ],\n      \"slowest_functions\": [\n", json_out);

@@ -1,0 +1,216 @@
+Current Session
+
+«This file contains temporary working context. Update it as work progresses.
+Do not treat this file as permanent architecture or project history.»
+
+Current Project State
+
+IMUS has a working analysis pipeline covering:
+
+- Repository file discovery and ingestion.
+- Clang and Tree-sitter frontends.
+- IR construction and TypeTable integration.
+- Cross-file symbol and reference reconciliation.
+- Call graph generation.
+- CFG, DFG, and PDG construction.
+- Two-tier JSON export.
+- A graph UI with repository-level and function-level views.
+
+See "architecture.md" for the benchmark-backed pipeline and "status.md" for implementation status.
+
+Current Development Priorities
+
+Primary workstream: Core engineering
+
+The user is currently responsible for core engineering and performance work.
+
+Areas include:
+
+- Analysis correctness.
+- IR and reconciliation improvements.
+- Symbol and type lookup performance.
+- CFG, DFG, and PDG correctness and performance.
+- Pipeline optimization.
+- Benchmarking and regression testing.
+
+Do not independently redesign or modify these areas unless explicitly requested.
+
+Your workstream: Product integration
+
+Focus on completing the parts that make IMUS usable as an actual application.
+
+Priority areas:
+
+1. CLI integration
+   
+   - Verify the standalone CLI implementation.
+   - Connect repository ingestion to the complete analysis pipeline.
+   - Connect analysis results to the two-tier JSON exporter.
+   - Ensure output directories and paths are handled correctly.
+   - Verify that the CLI works on arbitrary local repositories, not just the benchmark harness.
+
+2. Graph UI
+   
+   - Integrate the UI with the actual exporter output.
+   - Preserve the existing "analysis.html" and "analysis.js" architecture unless investigation demonstrates a need to change it.
+   - Ensure repository-level views work.
+   - Ensure users can switch between graph types.
+   - Ensure function-level CFG, DFG, and PDG views work.
+   - Verify navigation from repository overview to individual functions.
+
+3. Cleanup and validation
+   
+   - Identify obsolete code and redundant export paths.
+   - Remove or isolate legacy behavior only after verifying its purpose.
+   - Improve build and run instructions.
+   - Test the complete CLI-to-UI workflow.
+
+Queued Tasks (user-requested 2026-12-24; COMPLETED 2026-12-25)
+
+1. CLI completion and wiring — IMPLEMENTED & VERIFIED
+   - `build/imus` built via `make imus`.
+   - `imus analyse` (and alias `imus analysis`) runs full pipeline (ingestion -> reconciliation -> calls/refs -> CFG -> DFG -> PDG -> two-tier export to `.imus/` or `-o <DIR>`).
+   - `imus visualize` serves `graph-ui/` + export directory via dual-root local HTTP server and opens browser (supports `-i/--input`, `-p/--port`, `--no-open`).
+2. Edge color redesign (graph-ui) — IMPLEMENTED & VERIFIED
+   - Updated `graph-ui/analysis.html` CSS, SVG `<marker>` arrows, and Graph Legend to a high-contrast 360-degree palette (`Call` `#15803d`, `Include` `#ea580c`, `Decl/Ref` `#c026d3`, `Data Flow` `#0066ff`, `Control Dep` `#dc2626`, `Memory Dep` `#9333ea` dashed, `Control Flow` `#334155`, `Unresolved` `#ca8a04` dashed, `Type Ref` `#0d9488` dotted).
+3. Focus/dim highlight (graph-ui) — IMPLEMENTED & VERIFIED
+   - Implemented directional upstream+downstream transitive BFS in `graph-ui/analysis.js` + dim CSS in `graph-ui/analysis.html`: hover previews, click pins (hover never overrides pin), clicking same node / empty canvas / Escape unpins.
+
+Constraints: preserve the `analysis.html`/`analysis.js` architecture and the export contract; verify the CLI/UI source before editing.
+
+Current Export/UI Contract
+
+The current benchmark-backed export design uses:
+
+- "project.analysis.json" for repository-level information.
+- "functions/fn_<id>.json" for individual function graphs.
+
+The UI currently lives in:
+
+- "graph-ui/analysis.html"
+- "graph-ui/analysis.js"
+
+Repository-level views include:
+
+- "REPO_MODULES"
+- "REPO_SEMANTIC"
+- "REPO_INCLUDES"
+- "REPO_CALLS"
+
+Function-level graph types include:
+
+- CFG
+- DFG
+- PDG
+
+The intended user experience is hierarchical:
+
+Repository overview → files/modules/symbols → individual functions → selected analysis graph.
+
+Users must be able to choose which graph to inspect rather than being restricted to one graph type.
+
+Treat the benchmark-backed architecture as the current baseline. Verify the actual exporter and UI contracts in source before changing them.
+
+Important Known Issues
+
+The following issues have been identified in benchmarking. They are not automatically your responsibility to optimize.
+
+- JSON export spends significant time repeatedly opening and reading source files.
+- Some symbol and type lookups use linear scans.
+- The benchmark harness performs a redundant legacy export.
+- Large graph layouts can block the UI.
+- SVG rendering becomes expensive for dense graphs.
+- The function graph cache is currently unbounded.
+
+Avoid duplicating the user's ongoing core optimization work. UI-specific integration and usability improvements remain within your scope.
+
+Working Rules
+
+- Read only the context documents relevant to the task.
+- Inspect the actual implementation before making assumptions.
+- Distinguish verified behavior from inferred behavior.
+- Do not mark a feature implemented merely because its architecture is documented.
+- Avoid broad refactors when a localized change is sufficient.
+- Preserve existing interfaces unless a change is justified.
+- Do not silently change the analysis/export contract.
+- Test each meaningful change.
+- Report failures and uncertainty honestly.
+
+Session Handoff
+
+Update this section at the end of each session.
+
+Current task
+
+Branch `optimizations`: Completed Issue #1 (Clang frontend `O(1)` type/cursor cache, `CXFile` cache, `.c`-only TU ingestion with project-scoped header extraction + orphan `.h` fallback, and `<pthread.h>` multi-threaded per-TU staging with deterministic sorted main-thread merge), plus standalone CLI (`imus analyse`/`analysis`/`visualize`) and `graph-ui` edge color contrast + transitive focus/dim highlight.
+
+Progress
+
+- VERIFIED (`IMPLEMENTED`): Standalone CLI (`build/imus` via `make imus`) supporting `analyse`/`analysis` (full L3 pipeline -> `.imus/`) and `visualize` (dual-root HTTP server + browser launch), plus updated `test_cli`.
+- VERIFIED (`IMPLEMENTED`): `graph-ui` high-contrast edge color palette (`analysis.html`) and directional upstream+downstream transitive focus/dim highlight with hover preview and click-to-pin (`analysis.js`).
+- VERIFIED (`IMPLEMENTED`): Issue #1 in `include/frontend.h`, `src/analysis/frontend_clang.c`, `src/analysis/ingestion.c`, `tests/test_benchmark.c`:
+  - `ClangTypeEntityCache` (`O(1)` per-TU `CXCursor` hash table, caching positive matches and system-header misses).
+  - `ClangFileCache` (`O(1)` per-TU `CXFile` hash table using `clang_getSpellingLocation` + pointer equality / `clang_File_isEqual`, zero per-cursor `clang_getFileName`).
+  - `parse_c_clang_batch()`: `<pthread.h>` worker pool (one `CXIndex` per worker, private per-TU staging `IR*`), deterministic sorted main-thread merge with `CommittedEntityMap` header deduplication & `TypeTable` remapping, and orphan `.h` fallback.
+- VERIFIED (Benchmark on Apple M1, `34/34 COMPLETE`, 1 warmup + 3 measured runs):
+  - Phase 2 `Frontend Parse & IR/TU` wall time dropped from **`2,046.96 ms` → `152.84 ms`** (**`13.4×` speedup**, `92.5%` reduction; down to `1.03%` of core pipeline).
+  - Total IMUS AST extraction + merge work dropped from `1,559.52 ms` → `329.92 ms` (`311.19 ms` AST walk + `18.73 ms` merge).
+  - Libclang TUs parsed reduced from `34` → `18` (`14 .c` + `4 orphan .h`; `16 .h` extracted in-TU).
+
+- VERIFIED (`IMPLEMENTED`): Issue #2 (Phase 8a JSON Export & System Resources) in `src/export/analysis_json.c` and `tests/test_custom.c`:
+  - Lazy read-once `SourceFileCache` with single-pass `line_offsets[]` TOC (`O(1)` source range slicing).
+  - Reusable `64 KiB` `setvbuf` output buffer + chunked span `fwrite` in `write_json_string_n()`.
+  - Removed duplicate legacy per-function export loop from `tests/test_custom.c`.
+  - Benchmark (Apple M1, `34/34 COMPLETE`, 1 warmup + 3 measured runs): Phase 8a dropped from **`8,245.11 ms` → `800.56 ms`** (**`10.3×` speedup**, `-90.3%`); Core Pipeline Total dropped from **`14,862.55 ms` → `7,492.12 ms`**.
+
+- VERIFIED (`IMPLEMENTED`): Issue #3 (Part 1 — explicit 3-state `ResolutionState` stamp: `RES_UNCHECKED = 0`, `RES_INTERNAL`, `RES_EXTERNAL`) in `include/ir_base.h`, `include/ir_entity.h`, `src/ir/ir_entity.c`, `src/ir/ir_reconcile.c`, and `src/dfg/dfg.c`:
+  - `ir_reconcile_symbols_ex`, `ir_resolve_calls`, and `ir_resolve_references` stamp every checked entity `RES_INTERNAL` or `RES_EXTERNAL`.
+  - `dfg_resolve_reference()` returns `IR_INVALID_ID` immediately on `RES_EXTERNAL`, skipping repeated full-IR rescans while preserving fallback behavior for `RES_UNCHECKED`.
+  - Benchmark (Apple M1, `34/34 COMPLETE`, 1 warmup + 3 measured runs): Phase 6 DFG dropped from **`4,489.36 ms` → `35.86 ms`** (**`125.2×` speedup**, `-99.2%`); Core Pipeline Total dropped from **`7,492.12 ms` → `3,174.63 ms`**.
+
+- VERIFIED (`PARTIAL` on host macOS — `HAS_TREESITTER=0`): Clang-default + Tree-sitter fallback & Tree-sitter preprocessing improvements:
+  - Added `fallback_to_treesitter` (`IRIngestionConfig`) and `fallback_files` (`IRIngestionReport`) in `include/ir_ingestion.h` and `src/analysis/ingestion.c`, enabled by default in `CLI/cli.c` (`imus analyse`) when `-f clang` is selected.
+  - Added `TSMacroTable` (`preproc_function_def` / `#undef` macro-call filtering while recursing into macro arguments) and statement-level `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else` tagged `IR_TYPE_IF_STMT` branch emission in `src/analysis/frontend_treesitter.c`.
+  - Wired `src/cfg/cfg.c` (`cfg_handle_if`) to emit `CFG_CERTAINTY_POSSIBLE` edges for preprocessor-tagged (`name[0] == '#'`) branch entities.
+  - Compiled & tested on host macOS (`make test_all`, `make imus`, CLI E2E); `frontend_treesitter.c` itself still needs `HAS_TREESITTER=1` compile/test verification in the Linux/Alpine VM.
+
+- VERIFIED (`IMPLEMENTED` on macOS Apple Silicon): Installed Homebrew `tree-sitter` (`0.27.3`) + compiled `libtree-sitter-c.dylib` (`v0.23.4`), enabling `HAS_TREESITTER=1` on macOS; `make test_all` passed for BOTH `FRONTEND_CLANG` and `FRONTEND_TREE_SITTER` (0 warnings).
+- VERIFIED (`IMPLEMENTED` on macOS; Alpine & Ubuntu/Debian bootstrap paths implemented but unverified in VM): Build, Dependency Management & Installation System:
+  - `scripts/doctor.sh` (read-only diagnostics with `OK`/`MISSING`/`INCOMPATIBLE`/`UNKNOWN`/`NONE` + `--json`).
+  - `scripts/bootstrap.sh` (consent-gated macOS/Debian/Alpine dependency bootstrap + `--check`).
+  - `install.sh` & `uninstall.sh` (local/user/system/custom prefix install, manifest-scoped safe uninstall, post-install execution check).
+  - Relocatable `share/imus/graph-ui` resolution in `CLI/cli.c` (`_NSGetExecutablePath` / `/proc/self/exe`), `Makefile` targets (`doctor`, `bootstrap`, `bootstrap-check`, `rebuild`, `install`, `install-user`, `install-local`, `uninstall`, `test_install`), `docs/build_and_install.md`, `README.md`, and `tests/test_install.sh` (10/10 PASS).
+
+Files changed
+
+- `CLI/cli.h`, `CLI/cli.c`, `tests/test_cli.c`, `Makefile`
+- `graph-ui/analysis.html`, `graph-ui/analysis.js`
+- `include/frontend.h`, `src/analysis/frontend_clang.c`, `src/analysis/ingestion.c`, `tests/test_benchmark.c`
+- `src/export/analysis_json.c`, `tests/test_custom.c`
+- `include/ir_base.h`, `include/ir_entity.h`, `src/ir/ir_entity.c`, `src/ir/ir_reconcile.c`, `src/dfg/dfg.c`
+- `include/ir_ingestion.h`, `src/analysis/frontend_treesitter.c`, `src/cfg/cfg.c`
+- `scripts/doctor.sh`, `scripts/bootstrap.sh`, `install.sh`, `uninstall.sh`, `tests/test_install.sh`, `docs/build_and_install.md`, `README.md`
+- `.gemini/context/session.md`, `.gemini/context/status.md`
+
+Tests
+
+- `make test_all` — PASSED (0 warnings).
+- `make imus` — PASSED (`build/imus` built with 0 warnings; E2E verified on `tests/fixtures/multifile_calls`).
+- `node --check graph-ui/analysis.js` — PASSED.
+- `make test_benchmark DIR=. BENCH_FRONTEND=clang BENCH_VIZ=0 BENCH_BROWSER=0` — PASSED (`34/34 COMPLETE`, `152.84 ms` mean Phase 2 parse).
+
+Remaining work
+
+- Next major C pipeline bottlenecks visible in benchmark (`3,174.63 ms` total):
+  - Phases 4b/4c Call & Reference Resolution (`1,733.94 ms`, `54.6%` of core runtime — awaiting Issue #3 Part 2 indexed symbol lookup).
+  - Phase 8a Two-Tier JSON Export (`804.79 ms`, `25.4%`).
+  - Phase 7 PDG Build & Validation (`416.02 ms`, `13.1%`).
+- Verify `HAS_TREESITTER=1` build/tests in Alpine/Linux VM.
+
+Known blockers
+
+- Host macOS lacks Homebrew `tree-sitter` (`HAS_TREESITTER=0`), so `FRONTEND_TREE_SITTER` tests remain skipped on host.
+
+Next action
+
+Proceed to the next optimization bottleneck (e.g. Phase 8a JSON export read-once source buffer cache or Phase 4b/4c/6 indexed symbol lookup), or commit the completed changes on `optimizations`.

@@ -198,6 +198,7 @@ IRIngestionConfig ir_ingestion_default_config(FrontendKind frontend) {
         .frontend = frontend,
         .auto_reconcile = true,
         .auto_resolve_calls = true,
+        .fallback_to_treesitter = false,
         .reconcile_config = ir_reconcile_default_config(),
         .clang_args = NULL,
         .num_clang_args = 0,
@@ -269,95 +270,195 @@ int ir_ingest_directory_report(
         ? IR_PROV_CLANG
         : IR_PROV_TREE_SITTER;
 
-    /* Stage 2: Parse each file into IR (interning TypeIDs & enriching linkage) and record TU memberships */
+    /* Stage 2: Parse project files into IR (interning TypeIDs & enriching linkage) and record TU memberships */
     size_t files_ingested = 0;
     size_t files_failed = 0;
-    for (size_t i = 0; i < files.count; i++) {
-        const char* full_path = files.paths[i];
-        FileID fid = ir_register_file(ir, full_path);
-        if (fid == IR_INVALID_FILE_ID) {
-            fprintf(stderr, "ingestion: could not register '%s'\n", full_path);
-            files_failed++;
-            continue;
+    size_t fallback_files = 0;
+
+    if (config->frontend == FRONTEND_CLANG && files.count > 0) {
+        FileID* fids = (FileID*)calloc(files.count, sizeof(FileID));
+        ClangBatchFileReport* reports = (ClangBatchFileReport*)calloc(files.count, sizeof(ClangBatchFileReport));
+        if (fids == NULL || reports == NULL) {
+            free(fids);
+            free(reports);
+            tu_table_destroy(owned_tus);
+            file_list_destroy(&files);
+            return -1;
+        }
+        for (size_t i = 0; i < files.count; i++) {
+            fids[i] = ir_register_file(ir, files.paths[i]);
+            if (fids[i] == IR_INVALID_FILE_ID) {
+                fprintf(stderr, "ingestion: could not register '%s'\n", files.paths[i]);
+            }
         }
 
-        size_t entities_before = ir_entity_count(ir);
-        int parse_res = -1;
-        if (config->frontend == FRONTEND_CLANG) {
-            parse_res = parse_c_clang(
-                ir,
-                fid,
-                full_path,
-                config->clang_args,
-                config->num_clang_args
-            );
+        ClangBatchTimings batch_timings = {0};
+        int batch_rc = parse_c_clang_batch(
+            ir,
+            active_tus,
+            fids,
+            (const char* const*)files.paths,
+            files.count,
+            config->clang_args,
+            config->num_clang_args,
+            0,
+            reports,
+            &batch_timings
+        );
+
+        if (batch_rc != 0) {
+            files_failed = files.count;
         } else {
+            for (size_t i = 0; i < files.count; i++) {
+                if (reports[i].ok) {
+                    files_ingested++;
+                    continue;
+                }
+
+                bool recovered = false;
+                if (config->fallback_to_treesitter && fids[i] != IR_INVALID_FILE_ID) {
+#ifndef IMUS_NO_TREESITTER
+                    fprintf(
+                        stderr,
+                        "ingestion: Clang failed for '%s'; falling back to Tree-sitter (syntax-only)\n",
+                        files.paths[i]
+                    );
+                    size_t entities_before = ir_entity_count(ir);
+                    int ts_rc = parse_c_treesitter_file(ir, fids[i], files.paths[i]);
+                    size_t entities_after = ir_entity_count(ir);
+                    bool ts_ok = (ts_rc == 0);
+                    bool found_ts_tu = false;
+                    for (EntityID eid = (EntityID)(entities_before + 1);
+                         ts_ok && eid <= entities_after;
+                         eid++) {
+                        const IREntity* ent = ir_get_entity_const(ir, eid);
+                        if (ent != NULL &&
+                            ent->type == IR_TYPE_TRANSLATION_UNIT &&
+                            ent->source_range.file_id == fids[i]) {
+                            found_ts_tu = true;
+                            if (ent->status != IR_STATUS_VALID) {
+                                ts_ok = false;
+                            }
+                        }
+                    }
+                    if (ts_ok && found_ts_tu) {
+                        if (active_tus != NULL && is_c_source_file(files.paths[i])) {
+                            TranslationUnitID tu_id = tu_table_register(
+                                active_tus,
+                                fids[i],
+                                IR_PROV_TREE_SITTER,
+                                NULL,
+                                0
+                            );
+                            if (tu_id != TU_INVALID_ID) {
+                                for (EntityID eid = (EntityID)(entities_before + 1);
+                                     eid <= entities_after;
+                                     eid++) {
+                                    if (ir_get_entity_const(ir, eid) != NULL) {
+                                        (void)tu_table_add_entity(active_tus, tu_id, eid);
+                                    }
+                                }
+                            }
+                        }
+                        recovered = true;
+                        fallback_files++;
+                        files_ingested++;
+                    }
+#endif
+                }
+
+                if (!recovered) {
+                    fprintf(
+                        stderr,
+                        "ingestion: incomplete or failed parse for '%s'\n",
+                        files.paths[i]
+                    );
+                    files_failed++;
+                }
+            }
+        }
+
+        free(reports);
+        free(fids);
+    } else {
+        for (size_t i = 0; i < files.count; i++) {
+            const char* full_path = files.paths[i];
+            FileID fid = ir_register_file(ir, full_path);
+            if (fid == IR_INVALID_FILE_ID) {
+                fprintf(stderr, "ingestion: could not register '%s'\n", full_path);
+                files_failed++;
+                continue;
+            }
+
+            size_t entities_before = ir_entity_count(ir);
+            int parse_res = -1;
 #ifdef IMUS_NO_TREESITTER
             fprintf(stderr, "ingestion: Tree-sitter frontend is not enabled in this build\n");
             parse_res = -1;
 #else
             parse_res = parse_c_treesitter_file(ir, fid, full_path);
 #endif
-        }
 
-        size_t entities_after = ir_entity_count(ir);
-        bool file_complete = parse_res == 0;
-        bool found_translation_unit = false;
-        for (EntityID eid = (EntityID)(entities_before + 1);
-             file_complete && eid <= entities_after;
-             eid++) {
-            const IREntity* entity = ir_get_entity_const(ir, eid);
-            if (entity != NULL &&
-                entity->type == IR_TYPE_TRANSLATION_UNIT &&
-                entity->source_range.file_id == fid) {
-                found_translation_unit = true;
-                if (entity->status != IR_STATUS_VALID) {
-                    file_complete = false;
-                }
-            }
-        }
-        if (!found_translation_unit) {
-            file_complete = false;
-        }
-
-        if (file_complete && active_tus != NULL && is_c_source_file(full_path)) {
-            TranslationUnitID tu_id = tu_table_register(
-                active_tus,
-                fid,
-                provenance,
-                config->clang_args,
-                config->num_clang_args > 0 ? (size_t)config->num_clang_args : 0
-            );
-            if (tu_id == TU_INVALID_ID) {
-                file_complete = false;
-            } else {
-                for (EntityID eid = (EntityID)(entities_before + 1);
-                     eid <= entities_after;
-                     eid++) {
-                    if (ir_get_entity_const(ir, eid) != NULL &&
-                        tu_table_add_entity(active_tus, tu_id, eid) != 0) {
+            size_t entities_after = ir_entity_count(ir);
+            bool file_complete = parse_res == 0;
+            bool found_translation_unit = false;
+            for (EntityID eid = (EntityID)(entities_before + 1);
+                 file_complete && eid <= entities_after;
+                 eid++) {
+                const IREntity* entity = ir_get_entity_const(ir, eid);
+                if (entity != NULL &&
+                    entity->type == IR_TYPE_TRANSLATION_UNIT &&
+                    entity->source_range.file_id == fid) {
+                    found_translation_unit = true;
+                    if (entity->status != IR_STATUS_VALID) {
                         file_complete = false;
-                        break;
                     }
                 }
             }
-        }
+            if (!found_translation_unit) {
+                file_complete = false;
+            }
 
-        if (file_complete) {
-            files_ingested++;
-        } else {
-            fprintf(
-                stderr,
-                "ingestion: incomplete or failed parse for '%s'\n",
-                full_path
-            );
-            files_failed++;
+            if (file_complete && active_tus != NULL && is_c_source_file(full_path)) {
+                TranslationUnitID tu_id = tu_table_register(
+                    active_tus,
+                    fid,
+                    provenance,
+                    config->clang_args,
+                    config->num_clang_args > 0 ? (size_t)config->num_clang_args : 0
+                );
+                if (tu_id == TU_INVALID_ID) {
+                    file_complete = false;
+                } else {
+                    for (EntityID eid = (EntityID)(entities_before + 1);
+                         eid <= entities_after;
+                         eid++) {
+                        if (ir_get_entity_const(ir, eid) != NULL &&
+                            tu_table_add_entity(active_tus, tu_id, eid) != 0) {
+                            file_complete = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (file_complete) {
+                files_ingested++;
+            } else {
+                fprintf(
+                    stderr,
+                    "ingestion: incomplete or failed parse for '%s'\n",
+                    full_path
+                );
+                files_failed++;
+            }
         }
     }
 
     if (report != NULL) {
         report->ingested_files = files_ingested;
         report->failed_files = files_failed;
+        report->fallback_files = fallback_files;
         report->input_complete = files_failed == 0;
     }
 

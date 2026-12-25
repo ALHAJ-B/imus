@@ -593,8 +593,10 @@ static int cfg_handle_if(CFGBuilderCtx* ctx, EntityID if_id, FlowState* state) {
     EntityID cond_id = find_first_child_with_role(ctx->ir, if_id, IR_ROLE_CONDITION);
     EntityID then_id = find_first_child_with_role(ctx->ir, if_id, IR_ROLE_THEN);
     EntityID else_id = find_first_child_with_role(ctx->ir, if_id, IR_ROLE_ELSE);
+    const IREntity* if_entity = ir_get_entity_const(ctx->ir, if_id);
+    bool is_preproc_branch = (if_entity != NULL && if_entity->name != NULL && if_entity->name[0] == '#');
 
-    CFGEdgeCertainty cert = CFG_CERTAINTY_CONFIRMED;
+    CFGEdgeCertainty cert = is_preproc_branch ? CFG_CERTAINTY_POSSIBLE : CFG_CERTAINTY_CONFIRMED;
     if (cond_id == IR_INVALID_ID) {
         ctx->has_partial_or_error = true;
         cert = CFG_CERTAINTY_POSSIBLE;

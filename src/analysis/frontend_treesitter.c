@@ -11,6 +11,70 @@ const TSLanguage *tree_sitter_c(void);
 
 /*
  * ============================================================================
+ * Per-File Function-Like Macro Table (#define FOO(...) / #undef FOO)
+ * ============================================================================
+ * Filters Tree-sitter macro invocations out of IR_TYPE_CALL_EXPR while still
+ * traversing their argument expressions for real function calls and references.
+ */
+typedef struct {
+    char** names;
+    size_t count;
+    size_t capacity;
+} TSMacroTable;
+
+static _Thread_local TSMacroTable* g_active_ts_macros = NULL;
+
+static void ts_macro_table_destroy(TSMacroTable* tbl) {
+    if (tbl == NULL) return;
+    for (size_t i = 0; i < tbl->count; i++) {
+        free(tbl->names[i]);
+    }
+    free(tbl->names);
+    tbl->names = NULL;
+    tbl->count = 0;
+    tbl->capacity = 0;
+}
+
+static bool ts_macro_table_contains(const TSMacroTable* tbl, const char* name) {
+    if (tbl == NULL || name == NULL || name[0] == '\0') return false;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->names[i] != NULL && strcmp(tbl->names[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ts_macro_table_add(TSMacroTable* tbl, const char* name) {
+    if (tbl == NULL || name == NULL || name[0] == '\0') return;
+    if (ts_macro_table_contains(tbl, name)) return;
+    if (tbl->count == tbl->capacity) {
+        size_t new_cap = tbl->capacity == 0 ? 32 : tbl->capacity * 2;
+        char** grown = (char**)realloc(tbl->names, new_cap * sizeof(char*));
+        if (grown == NULL) return;
+        tbl->names = grown;
+        tbl->capacity = new_cap;
+    }
+    char* copy = strdup(name);
+    if (copy != NULL) {
+        tbl->names[tbl->count++] = copy;
+    }
+}
+
+static void ts_macro_table_remove(TSMacroTable* tbl, const char* name) {
+    if (tbl == NULL || name == NULL || name[0] == '\0') return;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->names[i] != NULL && strcmp(tbl->names[i], name) == 0) {
+            free(tbl->names[i]);
+            tbl->names[i] = tbl->names[tbl->count - 1];
+            tbl->count--;
+            return;
+        }
+    }
+}
+
+/*
+ * ============================================================================
  * Internal Helpers: Source Location & Substring Extraction
  * ============================================================================
  */
@@ -968,6 +1032,155 @@ static void ts_walk_cst_ex(
     EntityID new_entity_id = IR_INVALID_ID;
     IRChildRole assigned_role = pending_role != IR_ROLE_INVALID ? pending_role : IR_ROLE_NONE;
 
+    /* Function-like macro definitions (#define FOO(x) ...): record in TSMacroTable */
+    if (strcmp(type, "preproc_function_def") == 0) {
+        TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
+        if (!ts_node_is_null(name_node) && g_active_ts_macros != NULL) {
+            char* macro_name = ts_node_get_text(name_node, source_code);
+            if (macro_name != NULL) {
+                ts_macro_table_add(g_active_ts_macros, macro_name);
+                free(macro_name);
+            }
+        }
+        return;
+    }
+
+    /* Preprocessor #undef directives: remove macro from active TSMacroTable */
+    if (strcmp(type, "preproc_call") == 0) {
+        TSNode dir_node = ts_node_child_by_field_name(node, "directive", 9);
+        TSNode arg_node = ts_node_child_by_field_name(node, "argument", 8);
+        if (!ts_node_is_null(dir_node) && !ts_node_is_null(arg_node) && g_active_ts_macros != NULL) {
+            char* dir_text = ts_node_get_text(dir_node, source_code);
+            if (dir_text != NULL && strstr(dir_text, "undef") != NULL) {
+                char* arg_text = ts_node_get_text(arg_node, source_code);
+                if (arg_text != NULL) {
+                    char* p = arg_text;
+                    while (*p == ' ' || *p == '\t') p++;
+                    char* end = p;
+                    while (*end != '\0' && (isalnum((unsigned char)*end) || *end == '_')) end++;
+                    *end = '\0';
+                    if (*p != '\0') {
+                        ts_macro_table_remove(g_active_ts_macros, p);
+                    }
+                    free(arg_text);
+                }
+            }
+            free(dir_text);
+        }
+        return;
+    }
+
+    /*
+     * Preprocessor conditional branches (#ifdef / #ifndef / #if / #elif) inside function bodies:
+     * Emit tagged IR_TYPE_IF_STMT (name starting with '#') so CFG builds POSSIBLE mutually
+     * exclusive branch edges instead of silently flattening dead branches sequentially.
+     */
+    if (emit_stmt_expr &&
+        (strcmp(type, "preproc_ifdef") == 0 ||
+         strcmp(type, "preproc_if") == 0 ||
+         strcmp(type, "preproc_elif") == 0)) {
+        TSNode cond_node = strcmp(type, "preproc_ifdef") == 0
+            ? ts_node_child_by_field_name(node, "name", 4)
+            : ts_node_child_by_field_name(node, "condition", 9);
+        TSNode alt_node = ts_node_child_by_field_name(node, "alternative", 11);
+
+        char* cond_text = !ts_node_is_null(cond_node)
+            ? ts_node_get_text(cond_node, source_code)
+            : NULL;
+        const char* kw = "#if";
+        if (strcmp(type, "preproc_elif") == 0) {
+            kw = "#elif";
+        } else if (strcmp(type, "preproc_ifdef") == 0) {
+            uint32_t sb = ts_node_start_byte(node);
+            uint32_t eb = ts_node_end_byte(node);
+            if (eb > sb && strstr(source_code + sb, "ifndef") != NULL &&
+                (cond_node.id == NULL || (uint32_t)(strstr(source_code + sb, "ifndef") - source_code) < ts_node_start_byte(cond_node))) {
+                kw = "#ifndef";
+            } else {
+                kw = "#ifdef";
+            }
+        }
+        char guard_label[256];
+        if (cond_text != NULL && cond_text[0] != '\0') {
+            snprintf(guard_label, sizeof(guard_label), "%s %s", kw, cond_text);
+        } else {
+            snprintf(guard_label, sizeof(guard_label), "%s", kw);
+        }
+
+        EntityID branch_id = ir_add_entity(
+            ir,
+            IR_TYPE_IF_STMT,
+            guard_label,
+            current_parent_id,
+            range,
+            IR_PROV_TREE_SITTER,
+            IR_STATUS_VALID
+        );
+        ts_set_non_object_semantics(ir, branch_id, IR_STORAGE_NONE, assigned_role);
+
+        if (!ts_node_is_null(cond_node)) {
+            EntityID cond_id = ir_add_entity(
+                ir,
+                IR_TYPE_LITERAL,
+                cond_text != NULL ? cond_text : guard_label,
+                branch_id,
+                ts_node_to_range(cond_node, file_id),
+                IR_PROV_TREE_SITTER,
+                IR_STATUS_VALID
+            );
+            ts_set_non_object_semantics(ir, cond_id, IR_STORAGE_NONE, IR_ROLE_CONDITION);
+        }
+        free(cond_text);
+
+        /* Wrap all active-arm statements under IR_ROLE_THEN */
+        EntityID then_block_id = ir_add_entity(
+            ir,
+            IR_TYPE_COMPOUND_STMT,
+            NULL,
+            branch_id,
+            range,
+            IR_PROV_TREE_SITTER,
+            IR_STATUS_VALID
+        );
+        ts_set_non_object_semantics(ir, then_block_id, IR_STORAGE_NONE, IR_ROLE_THEN);
+
+        uint32_t ccount = ts_node_child_count(node);
+        for (uint32_t i = 0; i < ccount; i++) {
+            TSNode ch = ts_node_child(node, i);
+            if (!ts_node_is_named(ch)) continue;
+            if (!ts_node_is_null(cond_node) && ts_node_eq(ch, cond_node)) continue;
+            if (!ts_node_is_null(alt_node) && ts_node_eq(ch, alt_node)) continue;
+            ts_walk_cst_ex(ch, ir, file_id, then_block_id, source_code, IR_ROLE_NONE, true);
+        }
+
+        /* Handle #else / #elif alternative arm under IR_ROLE_ELSE */
+        if (!ts_node_is_null(alt_node)) {
+            const char* alt_type = ts_node_type(alt_node);
+            if (strcmp(alt_type, "preproc_elif") == 0) {
+                ts_walk_cst_ex(alt_node, ir, file_id, branch_id, source_code, IR_ROLE_ELSE, true);
+            } else {
+                EntityID else_block_id = ir_add_entity(
+                    ir,
+                    IR_TYPE_COMPOUND_STMT,
+                    NULL,
+                    branch_id,
+                    ts_node_to_range(alt_node, file_id),
+                    IR_PROV_TREE_SITTER,
+                    IR_STATUS_VALID
+                );
+                ts_set_non_object_semantics(ir, else_block_id, IR_STORAGE_NONE, IR_ROLE_ELSE);
+                uint32_t acount = ts_node_child_count(alt_node);
+                for (uint32_t i = 0; i < acount; i++) {
+                    TSNode ach = ts_node_child(alt_node, i);
+                    if (ts_node_is_named(ach)) {
+                        ts_walk_cst_ex(ach, ir, file_id, else_block_id, source_code, IR_ROLE_NONE, true);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     /* Syntactic #include directives: record in FileIncludeTable without adding AST entities */
     if (strcmp(type, "preproc_include") == 0) {
         TSNode path_node = ts_node_child_by_field_name(node, "path", 4);
@@ -1831,6 +2044,22 @@ static void ts_walk_cst_ex(
             callee_name = ts_node_get_text(target_node, source_code);
         }
 
+        /* Filter function-like macro invocations while preserving nested calls/refs in arguments */
+        if (callee_name != NULL && ts_macro_table_contains(g_active_ts_macros, callee_name)) {
+            free(callee_name);
+            TSNode args_node = ts_node_child_by_field_name(node, "arguments", 9);
+            if (!ts_node_is_null(args_node)) {
+                uint32_t acount = ts_node_child_count(args_node);
+                for (uint32_t i = 0; i < acount; i++) {
+                    TSNode arg_child = ts_node_child(args_node, i);
+                    if (ts_node_is_named(arg_child)) {
+                        ts_walk_cst_ex(arg_child, ir, file_id, current_parent_id, source_code, assigned_role, true);
+                    }
+                }
+            }
+            return;
+        }
+
         new_entity_id = ir_add_entity(
             ir,
             IR_TYPE_CALL_EXPR,
@@ -2231,14 +2460,21 @@ int parse_c_treesitter(IR* ir, FileID file_id, const char* source_code, size_t l
     );
     ts_set_non_object_semantics(ir, tu_id, IR_STORAGE_NONE, IR_ROLE_NONE);
 
-    /* 4. Mark file scanned for #include tracking and walk CST */
+    /* 4. Mark file scanned for #include tracking and walk CST with active macro table */
     if (file_id != IR_INVALID_FILE_ID) {
         file_include_table_mark_scanned(ir_get_include_table(ir), file_id);
     }
+    TSMacroTable file_macros = {0};
+    TSMacroTable* prev_macros = g_active_ts_macros;
+    g_active_ts_macros = &file_macros;
+
     uint32_t child_count = ts_node_child_count(root_node);
     for (uint32_t i = 0; i < child_count; i++) {
         ts_walk_cst(ts_node_child(root_node, i), ir, file_id, tu_id, source_code);
     }
+
+    g_active_ts_macros = prev_macros;
+    ts_macro_table_destroy(&file_macros);
 
     file_include_table_resolve(ir_get_include_table(ir), ir, NULL, NULL, 0);
 

@@ -518,6 +518,9 @@ static EntityID dfg_resolve_reference(const IR* ir, EntityID ref_id) {
     if (ref->definition_id != IR_INVALID_ID) {
         return ref->definition_id;
     }
+    if (ref->resolution_state == RES_EXTERNAL) {
+        return IR_INVALID_ID;
+    }
     if (ref->name == NULL || ref->name[0] == '\0') {
         return IR_INVALID_ID;
     }

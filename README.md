@@ -13,6 +13,30 @@
 
 ---
 
+## Quick Start: Build, Install & Run
+
+```sh
+git clone <repository>
+cd ai-code-reviewer
+./install.sh                  # Checks deps, builds, tests, and installs to ~/.local
+```
+
+Other modes:
+- **Inspect environment only:** `./install.sh --check` or `make doctor`
+- **Build without installing:** `make all imus && make test_all`
+- **Local / system install:** `./install.sh --local` (`./.local`) or `./install.sh --system` (`/usr/local`)
+- **Uninstall cleanly:** `./uninstall.sh --user` (or `--local` / `--system`)
+
+Run IMUS on any C project:
+```sh
+imus analyse                  # Runs full L3 analysis into .imus/
+imus visualize                # Serves and opens the interactive graph explorer
+```
+
+See [docs/build_and_install.md](docs/build_and_install.md) for the full dependency audit, platform matrix, and troubleshooting guide.
+
+---
+
 ## Project Vision
 
 **AI Code Reviewer** is an experimental AI-powered system designed to **understand, explore, and reason about unfamiliar software codebases**.
