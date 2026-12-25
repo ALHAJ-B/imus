@@ -15,6 +15,7 @@ typedef struct{
   const char* analysis_level;
   bool no_call_graph;
   bool no_reconcile;
+  bool allow_partial_reconcile;
   bool verbose;
   bool quiet;
 

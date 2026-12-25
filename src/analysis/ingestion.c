@@ -198,6 +198,7 @@ IRIngestionConfig ir_ingestion_default_config(FrontendKind frontend) {
         .frontend = frontend,
         .auto_reconcile = true,
         .auto_resolve_calls = true,
+        .allow_partial_reconcile = false,
         .fallback_to_treesitter = false,
         .reconcile_config = ir_reconcile_default_config(),
         .clang_args = NULL,
@@ -474,8 +475,8 @@ int ir_ingest_directory_report(
         return -1;
     }
 
-    /* Never reconcile symbols or calls against a partial project. */
-    if (files_failed != 0) {
+    /* Never reconcile symbols or calls against a partial project unless explicitly opted in. */
+    if (files_failed != 0 && !config->allow_partial_reconcile) {
         tu_table_destroy(owned_tus);
         file_list_destroy(&files);
         return -1;
@@ -505,9 +506,9 @@ int ir_ingest_directory_report(
     file_list_destroy(&files);
     if (report != NULL) {
         report->postprocessing_complete = postprocessing_complete;
-        report->complete = postprocessing_complete;
+        report->complete = (files_failed == 0 && postprocessing_complete);
     }
-    return postprocessing_complete ? (int)files_ingested : -1;
+    return (files_failed == 0 && postprocessing_complete) ? (int)files_ingested : -1;
 }
 
 int ir_ingest_directory_ex(

@@ -181,6 +181,7 @@ void init_default_config(CLIConfig *configuration) {
   configuration->analysis_level = "L3";
   configuration->no_call_graph = false;
   configuration->no_reconcile = false;
+  configuration->allow_partial_reconcile = false;
   configuration->verbose = false;
   configuration->quiet = false;
 }
@@ -421,6 +422,7 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   ing_cfg.tu_table = tus;
   ing_cfg.auto_reconcile = (!configuration->no_reconcile && level_num >= 1);
   ing_cfg.auto_resolve_calls = (!configuration->no_call_graph && !configuration->no_reconcile && level_num >= 1);
+  ing_cfg.allow_partial_reconcile = configuration->allow_partial_reconcile;
   ing_cfg.fallback_to_treesitter = (frontend == FRONTEND_CLANG);
   ing_cfg.clang_args = (const char *const *)clang_args.items;
   ing_cfg.num_clang_args = (int)clang_args.count;
@@ -454,11 +456,20 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   }
 
   bool is_complete = (ing_rc >= 0 && report.complete && report.failed_files == 0);
+  bool postproc_ran = (is_complete || (configuration->allow_partial_reconcile && report.postprocessing_complete));
   if (!is_complete && !configuration->quiet) {
-    fprintf(stderr,
-            "Warning: partial ingestion (%zu/%zu files ingested, %zu failed); "
-            "exporting available graphs without full cross-file reconciliation.\n",
-            report.ingested_files, report.discovered_files, report.failed_files);
+    if (postproc_ran) {
+      fprintf(stderr,
+              "Warning: partial ingestion (%zu/%zu files ingested, %zu failed); "
+              "ran best-effort cross-file reconciliation on available files.\n",
+              report.ingested_files, report.discovered_files, report.failed_files);
+    } else {
+      fprintf(stderr,
+              "Warning: partial ingestion (%zu/%zu files ingested, %zu failed); "
+              "exporting available graphs without full cross-file reconciliation "
+              "(pass --allow-partial-reconcile to enable).\n",
+              report.ingested_files, report.discovered_files, report.failed_files);
+    }
   }
 
   size_t fn_count = 0;
@@ -531,8 +542,8 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   AnalysisExportOptions export_opts = analysis_export_default_options();
   export_opts.project_root = configuration->directory;
   export_opts.analysis_level = configuration->analysis_level;
-  export_opts.symbols_reconciled = (is_complete && ing_cfg.auto_reconcile);
-  export_opts.calls_resolved = (is_complete && ing_cfg.auto_resolve_calls);
+  export_opts.symbols_reconciled = (postproc_ran && ing_cfg.auto_reconcile);
+  export_opts.calls_resolved = (postproc_ran && ing_cfg.auto_resolve_calls);
 
   if (!configuration->quiet) {
     printf("[4/4] Exporting two-tier JSON to '%s'...\n", effective_out);
@@ -928,7 +939,8 @@ void print_analysis_help(void) {
   printf("Analysis\n");
   printf(" -a, --analysis-level <LEVEL>      Select Analysis depth (L0, L1, L2, or L3; Default: L3)\n");
   printf("     --no-reconcile                Disable Cross File reconciliation\n");
-  printf("     --no-call-graph               Disable Call Graph Resolution\n\n");
+  printf("     --no-call-graph               Disable Call Graph Resolution\n");
+  printf("     --allow-partial-reconcile     Run best-effort reconciliation & call resolution on partial ingestion\n\n");
 
   printf("Diagnosis\n");
   printf(" -v, --verbose                     Detailed Output\n");
@@ -955,6 +967,7 @@ enum {
   OPT_INCLUDE_TESTS,
   OPT_NO_RECONCILE,
   OPT_NO_CALL_GRAPH,
+  OPT_ALLOW_PARTIAL_RECONCILE,
   OPT_NO_OPEN
 };
 
@@ -985,6 +998,7 @@ int handle_analysis_cmd(int argc, char **argv) {
     {"include-tests", no_argument, NULL, OPT_INCLUDE_TESTS},
     {"no-reconcile", no_argument, NULL, OPT_NO_RECONCILE},
     {"no-call-graph", no_argument, NULL, OPT_NO_CALL_GRAPH},
+    {"allow-partial-reconcile", no_argument, NULL, OPT_ALLOW_PARTIAL_RECONCILE},
     {NULL, 0, NULL, 0}
   };
 
@@ -1034,6 +1048,9 @@ int handle_analysis_cmd(int argc, char **argv) {
         break;
       case OPT_NO_CALL_GRAPH:
         config.no_call_graph = true;
+        break;
+      case OPT_ALLOW_PARTIAL_RECONCILE:
+        config.allow_partial_reconcile = true;
         break;
       case '?':
         return 1;

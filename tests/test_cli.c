@@ -178,7 +178,7 @@ static void test_top_level_dispatch_and_visualize(void) {
     char err_buf[2048];
 
     /* 1. Both 'analyse' and 'analysis' aliases dispatch cleanly */
-    char* analyse_argv[] = { "imus", "analyse", "-d", "tests", "-q", NULL };
+    char* analyse_argv[] = { "imus", "analyse", "-d", "tests", "--allow-partial-reconcile", "-q", NULL };
     assert(run_dispatch_captured(imus_cli_main, ARGV_COUNT(analyse_argv), analyse_argv, out_buf, sizeof(out_buf), err_buf, sizeof(err_buf)) == 0);
     assert(out_buf[0] == '\0');
 
