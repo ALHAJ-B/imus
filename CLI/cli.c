@@ -818,6 +818,8 @@ int run_visualize_command(const VisualizeConfig *configuration) {
     "            return os.path.join(ui_dir, rel)\n"
     "        if clean.startswith('/data/'):\n"
     "            rel = os.path.normpath(clean[6:]).lstrip('/')\n"
+    "            if rel == 'project.analysis.json' and not os.path.exists(os.path.join(data_dir, rel)):\n"
+    "                return os.path.join(data_dir, json_name)\n"
     "            return os.path.join(data_dir, rel)\n"
     "        rel = os.path.normpath(clean).lstrip('/')\n"
     "        return os.path.join(ui_dir, rel)\n"

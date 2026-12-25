@@ -2166,18 +2166,32 @@ window.addEventListener("resize", () => {
   fitGraph(b.width || 1, b.height || 1);
 });
 
-/* Initial URL Boot (?project=... or ?graph=...) */
+/* Initial URL Boot (?project=... or ?graph=..., with HTTP auto-discovery fallback) */
 if (typeof ELK === "undefined") {
   setStatus("ELK.js did not load; check internet access.", true);
 }
 const params = new URLSearchParams(window.location.search);
 const bootUrl = params.get("project") || params.get("graph");
 if (bootUrl) {
+  setStatus(`Loading ${bootUrl}…`);
   fetch(bootUrl)
     .then(resp => {
       if (!resp.ok) throw new Error(`Could not load ${bootUrl}: HTTP ${resp.status}`);
       return resp.json();
     })
     .then(json => loadJsonPayload(json, bootUrl))
+    .catch(err => setStatus(err.message, true));
+} else if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+  const defaultUrl = "/data/project.analysis.json";
+  setStatus(`Loading ${defaultUrl}…`);
+  fetch(defaultUrl)
+    .then(resp => {
+      if (!resp.ok) return null;
+      return resp.json();
+    })
+    .then(json => {
+      if (json) return loadJsonPayload(json, defaultUrl);
+      setStatus("No graph loaded");
+    })
     .catch(err => setStatus(err.message, true));
 }
