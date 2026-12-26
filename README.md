@@ -186,3 +186,9 @@ imus/
 - **`imus: command not found` after `./install.sh`:** Add `~/.local/bin` to your `PATH` (`export PATH="$HOME/.local/bin:$PATH"` in `~/.bashrc` or `~/.zshrc`), or install system-wide with `./install.sh --system`.
 - **Viewing graphs from a remote VM:** Start the visualizer with `imus visualize -i <export-dir> --host 0.0.0.0 -p 8080 --no-open`, then forward port `8080` from your local machine (`ssh -N -L 8080:127.0.0.1:8080 <user>@<vm-ip>` or `gcloud compute ssh <VM> -- -N -L 8080:127.0.0.1:8080`) and open `http://127.0.0.1:8080`.
 - **Missing generated headers (e.g., `sqlite3.h`):** Run the target project's configure step (e.g., `./configure && make sqlite3.h`) or pass `--compile-commands build/compile_commands.json`.
+
+---
+
+## License
+
+IMUS is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for the full license text.

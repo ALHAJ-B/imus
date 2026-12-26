@@ -142,7 +142,7 @@ Update this section at the end of each session.
 
 Current task
 
-Branch `optimizations`: Completed Issue #1 (Clang frontend `O(1)` type/cursor cache, `CXFile` cache, `.c`-only TU ingestion with project-scoped header extraction + orphan `.h` fallback, and `<pthread.h>` multi-threaded per-TU staging with deterministic sorted main-thread merge), plus standalone CLI (`imus analyse`/`analysis`/`visualize`) and `graph-ui` edge color contrast + transitive focus/dim highlight.
+**IMUS `v1.0.0` Released on `main` (`e44c46c`, tag `v1.0.0`; `curl` benchmark docs at `79383c0`).** All V1 core pipeline optimizations, standalone CLI, density-driven Graph UI (including 60 FPS `<canvas>` Dependency Structure Matrix), build/install system, repository cleanup, and cross-platform verification (macOS `arm64`, Alpine Linux `3.23.4 / aarch64 / musl`, Ubuntu, Codespaces) are complete and merged to `main`.
 
 Progress
 
@@ -222,10 +222,22 @@ Handoff: Status of SQLite & Large-Repo Issues
    - Enabled `allow_partial_reconcile = true` by default in `CLI/cli.c` (`imus analyse`) so `CALL`/`DECLARES`/`GLOBAL_REF`/`FUNC_REF` graphs work on partial repos (`curl`, `sqlite`) out-of-the-box (`--no-reconcile` disables).
 5. **Density-Driven Graph Representations & Interactive `<canvas>` DSM — IMPLEMENTED & VERIFIED:**
    - Added `View` toolbar selector (`Auto (Density) | Node-Link (ELK) | Focus Grid | Matrix (DSM)`) and Retina `<canvas>` Dependency Structure Matrix in `graph-ui/analysis.html` & `graph-ui/analysis.js`. High-density structural graphs (`E > 400`, `V > 150`, or `E/V > 4.0`) auto-switch to the 60 FPS viewport-culled DSM with mutual-cycle highlights, hover tooltips, pan/zoom, click-to-inspect, and double-click drill-down.
-6. **Remaining Bottlenecks & Verification:**
-   - Phase 7 PDG Build & Validation (`1,143.59 ms` — `69.1%` of remaining `1.65 s` runtime, dominated by `ts_walk_cst_ex` at `809 ms`).
-   - Alpine Linux (`apk`) VM verification of bootstrap/install scripts.
+6. **V1 Pre-Release Cleanup, Release & Cross-Platform Verification — VERIFIED (`e44c46c`, `79383c0`):**
+   - Untracked `.imus/` (`409` files, `81 MiB`) and `code_review_webpage/` (`34` files, kept locally and added to `.gitignore`); removed `5` tracked binaries in `experiments/003-elf/`, empty `src/analysis/benchmark/benchmark.{c,h}`, empty `__init__.py` stubs, and unreferenced `tests/test0_imus.c`.
+   - Rewrote `README.md` (renamed to IMUS; added What Is Not Included in V1, Known Limitations & Issues You May Face, CLI reference, DSM guide, IMUS & `curl` benchmarks), updated `docs/build_and_install.md`, `docs/optimizations.md` (Section 6 `curl` per-phase benchmark), `.gemini/context/architecture.md`, and `.gemini/context/status.md`, and added explicit `--include` unimplemented warning in `CLI/cli.c`.
+   - Merged `optimizations` → `main` (`--no-ff`), tagged `v1.0.0`, and pushed `optimizations`, `main`, and `v1.0.0` to `origin`.
+   - **Verified macOS (`arm64`):** `make doctor` READY, `make test_all`, `make imus`, `make test_install` (10/10), `node --check graph-ui/analysis.js`, `curl` full CLI (`637/637 COMPLETE`, `402,546` entities, `4,896` fns in `29.49 s`), and `curl` pure-Clang `test_benchmark` (`11.40 s` wall, `442.80 MiB` JSON at `~164 MiB/s`).
+   - **Verified Alpine Linux (`3.23.4 / aarch64 / musl` in Lima `kernal-dev`):** `make BUILD_DIR=build-lima doctor` READY, `test_all` (Clang + Tree-sitter, 0 warnings), `imus`, and `test_install` (10/10).
+
+Remaining Post-V1 Work & Known Limitations
+
+- **Google Cloud VM browser viewing (`PARTIAL`):** GCP/Cloud Shell web-proxy graph viewing is not yet reliable without manual SSH port forwarding (`gcloud compute ssh <VM> -- -N -L 8080:127.0.0.1:8080`).
+- **Phase 7 PDG Build & Validation:** Now `69.1%` (`1,143.59 ms`) of IMUS's `1.65 s` runtime (dominated by giant functions like `ts_walk_cst_ex` at `809 ms`).
+- **Per-TU `compile_commands.json` flags:** Currently aggregates project-wide `-I`/`-D`/`-std=` flags rather than per-file flag maps.
+- **Unimplemented `--include <PATTERN>`** (prints warning) and **unbounded `app.functionCache`** in `graph-ui/analysis.js`.
+- **Offline Node-Link mode:** `ELK.js 0.9.3` is loaded from CDN (Matrix DSM works offline).
+- **CFG/DFG/PDG exhaustive C11 edge-case completeness:** `UNKNOWN` beyond unit/integration suites.
 
 Next action
 
-Test the updated CLI (`git pull && ./install.sh --no-deps --skip-tests`) on `sqlite` and `curl` in the Ubuntu VM to verify fast cross-file `CALL`/`DECLARES`/`GLOBAL_REF`/`FUNC_REF` graphs.
+Choose the first post-V1 (V1.1 / V2) milestone: e.g., Phase 7 PDG optimization on large functions, per-TU `compile_commands.json` isolation, bounded UI `functionCache` + local ELK.js bundling for offline use, or beginning the next architectural phase.
