@@ -329,6 +329,7 @@ int ir_ingest_directory_report(
                     size_t entities_after = ir_entity_count(ir);
                     bool ts_ok = (ts_rc == 0);
                     bool found_ts_tu = false;
+                    IRStatus ts_tu_status = IR_STATUS_ERROR_NODE;
                     for (EntityID eid = (EntityID)(entities_before + 1);
                          ts_ok && eid <= entities_after;
                          eid++) {
@@ -337,10 +338,19 @@ int ir_ingest_directory_report(
                             ent->type == IR_TYPE_TRANSLATION_UNIT &&
                             ent->source_range.file_id == fids[i]) {
                             found_ts_tu = true;
-                            if (ent->status != IR_STATUS_VALID) {
+                            ts_tu_status = ent->status;
+                            if (ent->status != IR_STATUS_VALID && ent->status != IR_STATUS_PARTIAL) {
                                 ts_ok = false;
                             }
                         }
+                    }
+                    /*
+                     * Accept IR_STATUS_PARTIAL on Clang -> Tree-sitter fallback when
+                     * Tree-sitter extracted real declarations beyond the TU root (common
+                     * for macro-heavy C files like SQLite/curl without build headers).
+                     */
+                    if (ts_tu_status == IR_STATUS_PARTIAL && entities_after <= entities_before + 1) {
+                        ts_ok = false;
                     }
                     if (ts_ok && found_ts_tu) {
                         if (active_tus != NULL && is_c_source_file(files.paths[i])) {

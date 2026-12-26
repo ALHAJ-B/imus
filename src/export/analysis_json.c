@@ -776,25 +776,115 @@ static bool is_call_shadowed_by_local(const IR* ir, const IREntity* call_ent, En
     return false;
 }
 
-static EntityID find_matching_unresolved_decl(
+typedef struct {
+    const char* name;
+    uint64_t hash;
+    EntityID* ids;
+    size_t count;
+    size_t cap;
+} ExportDeclBucket;
+
+typedef struct {
+    ExportDeclBucket* buckets;
+    size_t cap;
+    size_t used;
+} ExportFuncDeclIndex;
+
+static uint64_t export_fnv1a(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void export_func_decl_index_destroy(ExportFuncDeclIndex* idx) {
+    if (idx == NULL) return;
+    if (idx->buckets != NULL) {
+        for (size_t i = 0; i < idx->cap; i++) {
+            free(idx->buckets[i].ids);
+        }
+        free(idx->buckets);
+    }
+    idx->buckets = NULL;
+    idx->cap = 0;
+    idx->used = 0;
+}
+
+static int export_func_decl_index_insert(ExportFuncDeclIndex* idx, const char* name, EntityID id) {
+    if (name == NULL || name[0] == '\0') return 0;
+    if (idx->cap == 0 || (idx->used + 1) * 10 >= idx->cap * 7) {
+        size_t new_cap = (idx->cap == 0) ? 256 : (idx->cap * 2);
+        ExportDeclBucket* nb = (ExportDeclBucket*)calloc(new_cap, sizeof(ExportDeclBucket));
+        if (nb == NULL) return -1;
+        size_t mask = new_cap - 1;
+        for (size_t i = 0; i < idx->cap; i++) {
+            if (idx->buckets[i].name == NULL) continue;
+            size_t pos = (size_t)(idx->buckets[i].hash & mask);
+            while (nb[pos].name != NULL) pos = (pos + 1) & mask;
+            nb[pos] = idx->buckets[i];
+        }
+        free(idx->buckets);
+        idx->buckets = nb;
+        idx->cap = new_cap;
+    }
+    uint64_t h = export_fnv1a(name);
+    size_t mask = idx->cap - 1;
+    size_t pos = (size_t)(h & mask);
+    while (idx->buckets[pos].name != NULL) {
+        if (idx->buckets[pos].hash == h && strcmp(idx->buckets[pos].name, name) == 0) break;
+        pos = (pos + 1) & mask;
+    }
+    ExportDeclBucket* b = &idx->buckets[pos];
+    if (b->name == NULL) {
+        b->name = name;
+        b->hash = h;
+        idx->used++;
+    }
+    if (b->count == b->cap) {
+        size_t ncap = (b->cap == 0) ? 4 : (b->cap * 2);
+        EntityID* grown = (EntityID*)realloc(b->ids, ncap * sizeof(EntityID));
+        if (grown == NULL) return -1;
+        b->ids = grown;
+        b->cap = ncap;
+    }
+    b->ids[b->count++] = id;
+    return 0;
+}
+
+static EntityID find_matching_unresolved_decl_indexed(
     const IR* ir,
+    const ExportFuncDeclIndex* decl_idx,
     FileID caller_file_id,
     const char* callee_name
 ) {
-    if (callee_name == NULL || callee_name[0] == '\0') {
+    if (decl_idx == NULL || decl_idx->cap == 0 || callee_name == NULL || callee_name[0] == '\0') {
         return IR_INVALID_ID;
     }
-    size_t count = ir_entity_count(ir);
+    uint64_t h = export_fnv1a(callee_name);
+    size_t mask = decl_idx->cap - 1;
+    size_t pos = (size_t)(h & mask);
+    const ExportDeclBucket* bucket = NULL;
+    while (decl_idx->buckets[pos].name != NULL) {
+        if (decl_idx->buckets[pos].hash == h &&
+            strcmp(decl_idx->buckets[pos].name, callee_name) == 0) {
+            bucket = &decl_idx->buckets[pos];
+            break;
+        }
+        pos = (pos + 1) & mask;
+    }
+    if (bucket == NULL) {
+        return IR_INVALID_ID;
+    }
+
     EntityID same_file_match = IR_INVALID_ID;
     EntityID ext_match = IR_INVALID_ID;
     size_t ext_matches = 0;
 
-    for (EntityID id = 1; id <= (EntityID)count; id++) {
-        const IREntity* e = ir_get_entity_const(ir, id);
-        if (e == NULL || e->type != IR_TYPE_FUNCTION_DECL ||
-            e->name == NULL || strcmp(e->name, callee_name) != 0) {
-            continue;
-        }
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* e = ir_get_entity_const(ir, bucket->ids[bi]);
+        if (e == NULL) continue;
         if (e->source_range.file_id == caller_file_id) {
             same_file_match = e->id;
             break;
@@ -1353,6 +1443,23 @@ int analysis_write_project_index_json(
         }
     }
 
+    /* Pre-index IR_TYPE_FUNCTION_DECL by name for O(1) unresolved call matching */
+    ExportFuncDeclIndex func_decl_idx = {0};
+    if (opts.calls_resolved) {
+        for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
+            const IREntity* e = ir_get_entity_const(ir, eid);
+            if (e != NULL && e->type == IR_TYPE_FUNCTION_DECL &&
+                e->name != NULL && e->name[0] != '\0') {
+                if (export_func_decl_index_insert(&func_decl_idx, e->name, eid) != 0) {
+                    export_func_decl_index_destroy(&func_decl_idx);
+                    free(sym_edges.items);
+                    free(file_edges.items);
+                    return -1;
+                }
+            }
+        }
+    }
+
     /* Second pass over statements/expressions for UNRESOLVED/INDIRECT calls and GLOBAL/FUNC references */
     for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
         const IREntity* e = ir_get_entity_const(ir, eid);
@@ -1368,16 +1475,18 @@ int analysis_write_project_index_json(
                     const char* tname = (e->name != NULL && e->name[0] != '\0') ? e->name : "<indirect>";
                     if (symbol_edge_list_add(
                             &sym_edges, caller_id, IR_INVALID_ID, tname, "INDIRECT_CALL", "UNRESOLVED", e->source_range, false) != 0) {
+                        export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);
                         return -1;
                     }
                 } else {
-                    EntityID decl_target = find_matching_unresolved_decl(
-                        ir, caller->source_range.file_id, e->name
+                    EntityID decl_target = find_matching_unresolved_decl_indexed(
+                        ir, &func_decl_idx, caller->source_range.file_id, e->name
                     );
                     if (symbol_edge_list_add(
                             &sym_edges, caller_id, decl_target, e->name, "UNRESOLVED_CALL", "UNRESOLVED", e->source_range, false) != 0) {
+                        export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);
                         return -1;
@@ -1400,6 +1509,7 @@ int analysis_write_project_index_json(
                 if (rkind != NULL) {
                     if (symbol_edge_list_add(
                             &sym_edges, owner_id, target->id, NULL, rkind, "CONFIRMED", e->source_range, true) != 0) {
+                        export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);
                         return -1;
@@ -1408,6 +1518,7 @@ int analysis_write_project_index_json(
             }
         }
     }
+    export_func_decl_index_destroy(&func_decl_idx);
 
     /* Serialize symbol_edges[] and roll up cross-file edges into file_edges[] */
     fputs("],\"symbol_edges\":[", output);

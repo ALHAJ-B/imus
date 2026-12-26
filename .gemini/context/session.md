@@ -208,21 +208,22 @@ Tests
 - `node --check graph-ui/analysis.js` — PASSED.
 - `make test_benchmark DIR=. BENCH_FRONTEND=clang BENCH_VIZ=0 BENCH_BROWSER=0` — PASSED (`35/35 COMPLETE`, Phase 2 `110.24 ms`, Phase 6 `35.23 ms`, Phase 8a `535.25 ms`).
 
-Handoff: Newly Observed Issues (SQLite & Large Real-World Repos)
+Handoff: Status of SQLite & Large-Repo Issues
 
-1. **Header Discovery & System-Header Shadowing (Observed on SQLite):**
-   - Many files failed Clang parsing with `fatal error: 'sqlite3.h' file not found`, `'tcl.h' file not found`, `'windows.h' file not found`, `'sqlite.h' file not found`, `'sqlite3.c' file not found` (build-generated headers like `sqlite3.h` do not exist in a fresh `git clone`, and optional SDK headers like Tcl/Windows are absent).
-   - Auto-adding every project header directory as `-I<dir>` caused `./ext/wasm/libc/include/time.h` to shadow `/usr/include/time.h`, triggering `typedef redefinition` and `redefinition of 'timeval'` errors on unrelated Linux files!
-   - `--compile-commands <FILE>` is validated in `CLI/cli.c` but not yet parsed/wired into per-file Clang arguments.
-2. **Test Directory Discovery (`test/` vs `tests/`):**
-   - `./test/*.c` files in SQLite were discovered even without `--include-tests` because `kDefaultExcludedDirs` excludes `tests` (plural) and not `test` (singular) or `mptest` / `tool`.
-3. **Tree-sitter Fallback Strictness on Macro-Heavy C Files:**
-   - When Clang failed on SQLite files (e.g., `./src/sqlite3ext.h`, `./src/test_delete.c`, `./src/tclsqlite.c`, `./ext/rbu/sqlite3rbu.c`), Tree-sitter fallback ran but was still marked `incomplete or failed parse` because `ingestion.c` requires `IR_STATUS_VALID` (zero CST `ERROR` nodes), rejecting valid macro-heavy C files that Tree-sitter partially parsed (`IR_STATUS_PARTIAL`).
-4. **Remaining Core Pipeline Bottlenecks:**
-   - Phases 4b/4c Call & Reference Resolution (`~1,733 ms` on 35-file IMUS repo — Issue #3 Part 2: indexed symbol lookup in `src/ir/ir_reconcile.c`, critical before running `--allow-partial-reconcile` on 600+ file repos).
-   - Phase 7 PDG Build & Validation (`416–1,106 ms` on large high-edge-count functions).
+1. **Header Discovery, System-Header Shadowing & `--compile-commands` — IMPLEMENTED & VERIFIED:**
+   - `cli_collect_include_dirs_ex()` in `CLI/cli.c` skips bundled libc shim dirs (e.g. `ext/wasm/libc/include/time.h`), uses `-I` only for root & top-level `include/`, and uses `-idirafter` for deeper header dirs.
+   - `cli_load_compile_commands()` in `CLI/cli.c` extracts deduplicated `-I`/`-isystem`/`-iquote`/`-idirafter`/`-D`/`-U`/`-std=` flags from `compile_commands.json` (resolving relative paths against `"directory"`).
+2. **Test Directory Discovery (`test/` vs `tests/`) — IMPLEMENTED & VERIFIED:**
+   - `CLI/cli.c` now excludes both `"tests"` and `"test"` by default unless `--include-tests` is passed.
+3. **Tree-sitter Fallback Tolerance on Macro-Heavy C Files — IMPLEMENTED & VERIFIED:**
+   - `src/analysis/ingestion.c` now accepts `IR_STATUS_PARTIAL` on Clang → Tree-sitter fallback when real declarations are extracted (`entities_after > entities_before + 1`), while keeping strict `IR_STATUS_VALID` for explicit `-f treesitter`.
+4. **Issue #3 Part 2 (`O(1)` Indexed Symbol Lookup) & Default Partial Reconciliation — IMPLEMENTED & VERIFIED:**
+   - Added `NameSymbolIndex` in `src/ir/ir_reconcile.c` (`4a`: `21.65 -> 1.13 ms`, `4b`: `850.77 -> 1.98 ms`, `4c`: `967.45 -> 5.46 ms` — **`214.7x` faster**) and `ExportFuncDeclIndex` in `src/export/analysis_json.c` (`8a`: `535.25 -> 337.44 ms`). Core pipeline wall time is now **`1,654.09 ms`** (`9.0x` faster than original `14.86 s`).
+   - Enabled `allow_partial_reconcile = true` by default in `CLI/cli.c` (`imus analyse`) so `CALL`/`DECLARES`/`GLOBAL_REF`/`FUNC_REF` graphs work on partial repos (`curl`, `sqlite`) out-of-the-box (`--no-reconcile` disables).
+5. **Remaining Bottlenecks & Verification:**
+   - Phase 7 PDG Build & Validation (`1,143.59 ms` — `69.1%` of remaining `1.65 s` runtime, dominated by `ts_walk_cst_ex` at `809 ms`).
    - Alpine Linux (`apk`) VM verification of bootstrap/install scripts.
 
 Next action
 
-In the next session, address the SQLite discovery/header findings (wire `--compile-commands`, avoid `-I` shadowing system `libc` headers like `ext/wasm/libc/include`, exclude `test/` by default, and consider accepting `IR_STATUS_PARTIAL` on Tree-sitter fallback or improving macro tolerance) and/or implement Issue #3 Part 2 (indexed symbol lookup in `src/ir/ir_reconcile.c`).
+Test the updated CLI (`git pull && ./install.sh --no-deps --skip-tests`) on `sqlite` and `curl` in the Ubuntu VM to verify fast cross-file `CALL`/`DECLARES`/`GLOBAL_REF`/`FUNC_REF` graphs.

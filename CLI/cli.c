@@ -181,7 +181,7 @@ void init_default_config(CLIConfig *configuration) {
   configuration->analysis_level = "L3";
   configuration->no_call_graph = false;
   configuration->no_reconcile = false;
-  configuration->allow_partial_reconcile = false;
+  configuration->allow_partial_reconcile = true;
   configuration->verbose = false;
   configuration->quiet = false;
 }
@@ -239,20 +239,71 @@ static bool cli_is_excluded_name(const char *name, const char *const *excl, size
   return false;
 }
 
-static void cli_collect_include_dirs(
+static bool cli_strlist_contains(const CliStrList *list, const char *s) {
+  for (size_t i = 0; i < list->count; i++) {
+    if (list->items[i] != NULL && strcmp(list->items[i], s) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int cli_strlist_push_unique(CliStrList *list, const char *s) {
+  if (cli_strlist_contains(list, s)) return 0;
+  return cli_strlist_push(list, s);
+}
+
+static bool cli_strlist_contains_pair(const CliStrList *list, const char *a, const char *b) {
+  for (size_t i = 0; i + 1 < list->count; i++) {
+    if (list->items[i] != NULL && list->items[i + 1] != NULL &&
+        strcmp(list->items[i], a) == 0 && strcmp(list->items[i + 1], b) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int cli_strlist_push_pair_unique(CliStrList *list, const char *a, const char *b) {
+  if (cli_strlist_contains_pair(list, a, b)) return 0;
+  if (cli_strlist_push(list, a) != 0) return -1;
+  return cli_strlist_push(list, b);
+}
+
+static bool cli_is_system_libc_header_name(const char *name) {
+  static const char *const kSysHeaders[] = {
+    "assert.h", "ctype.h", "errno.h", "fcntl.h", "float.h",
+    "inttypes.h", "limits.h", "locale.h", "math.h", "pthread.h",
+    "setjmp.h", "signal.h", "stdarg.h", "stdbool.h", "stddef.h",
+    "stdint.h", "stdio.h", "stdlib.h", "string.h", "strings.h",
+    "time.h", "unistd.h", "wchar.h", "wctype.h"
+  };
+  for (size_t i = 0; i < sizeof(kSysHeaders) / sizeof(kSysHeaders[0]); i++) {
+    if (strcmp(name, kSysHeaders[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool cli_has_h_extension(const char *name) {
+  size_t len = strlen(name);
+  return len > 2 && strcmp(name + len - 2, ".h") == 0;
+}
+
+static void cli_collect_include_dirs_ex(
   const char *dir_path,
+  int depth,
   const char *const *excl_dirs,
   size_t excl_count,
   CliStrList *out_args
 ) {
-  char flag[PATH_MAX + 3];
-  int n = snprintf(flag, sizeof(flag), "-I%s", dir_path);
-  if (n > 0 && (size_t)n < sizeof(flag)) {
-    (void)cli_strlist_push(out_args, flag);
-  }
-
   DIR *d = opendir(dir_path);
   if (d == NULL) return;
+
+  bool has_headers = false;
+  bool shadows_libc = false;
+  CliStrList subdirs = {0};
+
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
     if (ent->d_name[0] == '.') continue;
@@ -263,11 +314,319 @@ static void cli_collect_include_dirs(
     if (cn < 0 || (size_t)cn >= sizeof(child)) continue;
 
     struct stat st;
-    if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-      cli_collect_include_dirs(child, excl_dirs, excl_count, out_args);
+    if (lstat(child, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      (void)cli_strlist_push(&subdirs, child);
+    } else if (S_ISREG(st.st_mode) && cli_has_h_extension(ent->d_name)) {
+      has_headers = true;
+      if (cli_is_system_libc_header_name(ent->d_name)) {
+        shadows_libc = true;
+      }
     }
   }
   closedir(d);
+
+  /*
+   * Never auto-add bundled libc/WASM shim directories (e.g. ext/wasm/libc/include/time.h)
+   * that would shadow host /usr/include headers.
+   * Use -I for the repository root and top-level include/; use -idirafter for deeper
+   * subdirectories so system headers always resolve first.
+   */
+  if (!shadows_libc && (depth == 0 || has_headers)) {
+    const char *base = strrchr(dir_path, '/');
+    base = (base != NULL) ? base + 1 : dir_path;
+    bool use_front_I = (depth == 0) || (depth == 1 && strcmp(base, "include") == 0);
+    if (use_front_I) {
+      char flag[PATH_MAX + 3];
+      int n = snprintf(flag, sizeof(flag), "-I%s", dir_path);
+      if (n > 0 && (size_t)n < sizeof(flag)) {
+        (void)cli_strlist_push_unique(out_args, flag);
+      }
+    } else {
+      (void)cli_strlist_push_pair_unique(out_args, "-idirafter", dir_path);
+    }
+  }
+
+  for (size_t i = 0; i < subdirs.count; i++) {
+    cli_collect_include_dirs_ex(subdirs.items[i], depth + 1, excl_dirs, excl_count, out_args);
+  }
+  cli_strlist_free(&subdirs);
+}
+
+static void cli_collect_include_dirs(
+  const char *dir_path,
+  const char *const *excl_dirs,
+  size_t excl_count,
+  CliStrList *out_args
+) {
+  cli_collect_include_dirs_ex(dir_path, 0, excl_dirs, excl_count, out_args);
+}
+
+/* Minimal JSON string reader for compile_commands.json extraction */
+static const char *cli_json_skip_ws(const char *p) {
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  return p;
+}
+
+static const char *cli_json_read_string(const char *p, char *buf, size_t buf_sz) {
+  if (*p != '"') return NULL;
+  p++;
+  size_t out = 0;
+  while (*p != '\0' && *p != '"') {
+    char c = *p++;
+    if (c == '\\' && *p != '\0') {
+      char esc = *p++;
+      switch (esc) {
+        case 'n': c = '\n'; break;
+        case 'r': c = '\r'; break;
+        case 't': c = '\t'; break;
+        case '"': c = '"'; break;
+        case '\\': c = '\\'; break;
+        case '/': c = '/'; break;
+        default: c = esc; break;
+      }
+    }
+    if (out + 1 < buf_sz) {
+      buf[out++] = c;
+    }
+  }
+  buf[out] = '\0';
+  if (*p == '"') p++;
+  return p;
+}
+
+static void cli_resolve_cc_dir_path(
+  const char *entry_dir,
+  const char *raw_path,
+  char *out,
+  size_t out_sz
+) {
+  if (raw_path[0] == '/' || entry_dir == NULL || entry_dir[0] == '\0') {
+    snprintf(out, out_sz, "%s", raw_path);
+  } else {
+    snprintf(out, out_sz, "%s/%s", entry_dir, raw_path);
+  }
+}
+
+static void cli_ingest_cc_arg_tokens(
+  const char *entry_dir,
+  char *const *tokens,
+  size_t count,
+  CliStrList *out_args,
+  bool *out_saw_std
+) {
+  for (size_t i = 0; i < count; i++) {
+    const char *tok = tokens[i];
+    if (tok == NULL || tok[0] == '\0') continue;
+
+    if (strncmp(tok, "-I", 2) == 0) {
+      const char *val = tok + 2;
+      if (val[0] == '\0' && i + 1 < count) val = tokens[++i];
+      if (val[0] != '\0') {
+        char resolved[PATH_MAX];
+        cli_resolve_cc_dir_path(entry_dir, val, resolved, sizeof(resolved));
+        char flag[PATH_MAX + 3];
+        int n = snprintf(flag, sizeof(flag), "-I%s", resolved);
+        if (n > 0 && (size_t)n < sizeof(flag)) {
+          (void)cli_strlist_push_unique(out_args, flag);
+        }
+      }
+    } else if (strcmp(tok, "-isystem") == 0 || strcmp(tok, "-iquote") == 0 ||
+               strcmp(tok, "-idirafter") == 0) {
+      if (i + 1 < count && tokens[i + 1][0] != '\0') {
+        char resolved[PATH_MAX];
+        cli_resolve_cc_dir_path(entry_dir, tokens[i + 1], resolved, sizeof(resolved));
+        (void)cli_strlist_push_pair_unique(out_args, tok, resolved);
+        i++;
+      }
+    } else if (strncmp(tok, "-D", 2) == 0 || strncmp(tok, "-U", 2) == 0) {
+      if (tok[2] != '\0') {
+        (void)cli_strlist_push_unique(out_args, tok);
+      } else if (i + 1 < count && tokens[i + 1][0] != '\0') {
+        char flag[512];
+        int n = snprintf(flag, sizeof(flag), "%c%c%s", tok[0], tok[1], tokens[i + 1]);
+        if (n > 0 && (size_t)n < sizeof(flag)) {
+          (void)cli_strlist_push_unique(out_args, flag);
+        }
+        i++;
+      }
+    } else if (strncmp(tok, "-std=", 5) == 0) {
+      if (out_saw_std != NULL && !*out_saw_std) {
+        (void)cli_strlist_push_unique(out_args, tok);
+        *out_saw_std = true;
+      }
+    }
+  }
+}
+
+static void cli_split_shell_command(const char *cmd, CliStrList *out_tokens) {
+  const char *p = cmd;
+  char tok[PATH_MAX];
+  while (*p != '\0') {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p == '\0') break;
+    size_t len = 0;
+    char quote = '\0';
+    while (*p != '\0') {
+      char c = *p;
+      if (quote == '\0') {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
+        if (c == '\'' || c == '"') {
+          quote = c;
+          p++;
+          continue;
+        }
+        if (c == '\\' && p[1] != '\0') {
+          p++;
+          c = *p;
+        }
+      } else {
+        if (c == quote) {
+          quote = '\0';
+          p++;
+          continue;
+        }
+        if (quote == '"' && c == '\\' && p[1] != '\0') {
+          p++;
+          c = *p;
+        }
+      }
+      if (len + 1 < sizeof(tok)) tok[len++] = c;
+      p++;
+    }
+    tok[len] = '\0';
+    (void)cli_strlist_push(out_tokens, tok);
+  }
+}
+
+/*
+ * Extract deduplicated project-wide -I / -isystem / -iquote / -idirafter / -D / -U / -std=
+ * flags from a Clang JSON Compilation Database (compile_commands.json).
+ */
+static int cli_load_compile_commands(
+  const char *cc_path,
+  CliStrList *out_args,
+  bool *out_saw_std
+) {
+  FILE *fp = fopen(cc_path, "rb");
+  if (fp == NULL) return -1;
+  if (fseek(fp, 0, SEEK_END) != 0) {
+    fclose(fp);
+    return -1;
+  }
+  long fsz = ftell(fp);
+  if (fsz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+    fclose(fp);
+    return -1;
+  }
+  char *buf = (char *)malloc((size_t)fsz + 1);
+  if (buf == NULL) {
+    fclose(fp);
+    return -1;
+  }
+  size_t nread = fread(buf, 1, (size_t)fsz, fp);
+  fclose(fp);
+  buf[nread] = '\0';
+
+  const char *p = buf;
+  while (*p != '\0') {
+    while (*p != '\0' && *p != '{') p++;
+    if (*p != '{') break;
+    p++;
+
+    char entry_dir[PATH_MAX] = {0};
+    CliStrList entry_tokens = {0};
+
+    while (*p != '\0' && *p != '}') {
+      p = cli_json_skip_ws(p);
+      if (*p == '}') break;
+      if (*p == ',') {
+        p++;
+        continue;
+      }
+      if (*p != '"') {
+        p++;
+        continue;
+      }
+
+      char key[64];
+      p = cli_json_read_string(p, key, sizeof(key));
+      if (p == NULL) break;
+      p = cli_json_skip_ws(p);
+      if (*p == ':') p++;
+      p = cli_json_skip_ws(p);
+
+      if (strcmp(key, "directory") == 0 && *p == '"') {
+        p = cli_json_read_string(p, entry_dir, sizeof(entry_dir));
+        if (p == NULL) break;
+      } else if (strcmp(key, "command") == 0 && *p == '"') {
+        size_t cap = 16384;
+        char *cmd = (char *)malloc(cap);
+        if (cmd != NULL) {
+          p = cli_json_read_string(p, cmd, cap);
+          if (p != NULL) {
+            cli_split_shell_command(cmd, &entry_tokens);
+          }
+          free(cmd);
+          if (p == NULL) break;
+        }
+      } else if (strcmp(key, "arguments") == 0 && *p == '[') {
+        p++;
+        while (*p != '\0' && *p != ']') {
+          p = cli_json_skip_ws(p);
+          if (*p == ']') break;
+          if (*p == ',') {
+            p++;
+            continue;
+          }
+          if (*p == '"') {
+            char arg[PATH_MAX];
+            p = cli_json_read_string(p, arg, sizeof(arg));
+            if (p == NULL) break;
+            (void)cli_strlist_push(&entry_tokens, arg);
+          } else {
+            p++;
+          }
+        }
+        if (*p == ']') p++;
+      } else if (*p == '"') {
+        char discard[256];
+        p = cli_json_read_string(p, discard, sizeof(discard));
+        if (p == NULL) break;
+      } else if (*p == '[') {
+        int depth = 1;
+        p++;
+        while (*p != '\0' && depth > 0) {
+          if (*p == '"') {
+            char discard[64];
+            p = cli_json_read_string(p, discard, sizeof(discard));
+            if (p == NULL) break;
+          } else {
+            if (*p == '[') depth++;
+            else if (*p == ']') depth--;
+            p++;
+          }
+        }
+      } else {
+        while (*p != '\0' && *p != ',' && *p != '}') p++;
+      }
+    }
+    if (*p == '}') p++;
+
+    if (entry_tokens.count > 0) {
+      cli_ingest_cc_arg_tokens(
+        entry_dir,
+        entry_tokens.items,
+        entry_tokens.count,
+        out_args,
+        out_saw_std
+      );
+    }
+    cli_strlist_free(&entry_tokens);
+  }
+
+  free(buf);
+  return 0;
 }
 
 static int cli_mkdir_p(const char *path) {
@@ -369,7 +728,8 @@ int run_analysis_pipeline(CLIConfig *configuration) {
     }
   }
   if (!configuration->include_tests) {
-    if (cli_strlist_push(&excl_list, "tests") != 0) {
+    if (cli_strlist_push(&excl_list, "tests") != 0 ||
+        cli_strlist_push(&excl_list, "test") != 0) {
       cli_strlist_free(&excl_list);
       return 1;
     }
@@ -389,8 +749,15 @@ int run_analysis_pipeline(CLIConfig *configuration) {
     }
   }
 
-  /* Collect project -I include directories and standard C11/POSIX flags */
+  /* Collect compile_commands.json flags (if provided), project include dirs, and C11/POSIX defaults */
   CliStrList clang_args = {0};
+  bool cc_saw_std = false;
+  if (configuration->compile_commands != NULL) {
+    if (cli_load_compile_commands(configuration->compile_commands, &clang_args, &cc_saw_std) != 0) {
+      fprintf(stderr, "Warning: failed to read compile_commands file '%s'\n",
+              configuration->compile_commands);
+    }
+  }
   cli_collect_include_dirs(
     configuration->directory,
     (const char *const *)excl_list.items,
@@ -399,13 +766,15 @@ int run_analysis_pipeline(CLIConfig *configuration) {
   );
 #ifdef IMUS_CLI_EXTRA_INCLUDE
   if (IMUS_CLI_EXTRA_INCLUDE[0] != '\0') {
-    (void)cli_strlist_push(&clang_args, IMUS_CLI_EXTRA_INCLUDE);
+    (void)cli_strlist_push_unique(&clang_args, IMUS_CLI_EXTRA_INCLUDE);
   }
 #endif
-  (void)cli_strlist_push(&clang_args, "-D_GNU_SOURCE");
-  (void)cli_strlist_push(&clang_args, "-D_DEFAULT_SOURCE");
-  (void)cli_strlist_push(&clang_args, "-pthread");
-  (void)cli_strlist_push(&clang_args, "-std=gnu11");
+  (void)cli_strlist_push_unique(&clang_args, "-D_GNU_SOURCE");
+  (void)cli_strlist_push_unique(&clang_args, "-D_DEFAULT_SOURCE");
+  (void)cli_strlist_push_unique(&clang_args, "-pthread");
+  if (!cc_saw_std) {
+    (void)cli_strlist_push_unique(&clang_args, "-std=gnu11");
+  }
 
   IR *ir = ir_create();
   TUTable *tus = tu_table_create();
