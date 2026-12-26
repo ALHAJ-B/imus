@@ -197,3 +197,34 @@ Testing IMUS end-to-end on a fresh Ubuntu VM against `curl` (637 C/header files,
   * **Sparse / Function-Level Flow (`CFG`, `DFG`, `PDG`, or `V <= 80, E <= 80`):** ELK Layered Node-Link diagram.
   * **Medium Density (`80 < E <= 350`, `V <= 120`):** ELK Layered + `.dense-graph` faint background edges (hover/click highlights transitive chain).
   * **High Density (`E > 400`, `V > 150`, or `E / V > 4.0` on structural graphs like `curl/lib/`, `sqlite/src/`, `REPO_INCLUDES`, `REPO_CALLS`):** Interactive Retina `<canvas>` **Dependency Structure Matrix (DSM)** — viewport-culled 60 FPS rendering with zero edge crossings, nodes ordered by `(module, degree desc)` so hub headers and coupled clusters stand out, red-bordered mutual-cycle detection, hover crosshairs + tooltip, pan/zoom/Fit/Reset, click-to-inspect cells/nodes, and double-click-to-drill-down.
+
+---
+
+## 6. Real-World `curl` Benchmark (637 Files — Apple M1 `arm64`)
+
+Measured on a fresh `git clone` of `curl` (`637` C/header files) on macOS Apple M1 (`8` logical cores, `8 GiB` RAM, LLVM `23.1.7`, `tree-sitter 0.27.3`).
+
+### 6.1 End-to-End CLI (`imus analyse`, Clang + Tree-sitter Fallback + Cross-File Reconciliation)
+
+| Metric | Pre-Optimization (`optimizations` before hang/index fixes) | Current (`v1.0.0`) |
+| --- | --- | --- |
+| **Files Ingested** | `596 / 637` (`PARTIAL`, `41` failed) | **`637 / 637` (`COMPLETE`, `ts-fallback=100`)** |
+| **IR Entities** | ~380k+ | **`402,546`** |
+| **Functions (CFG / DFG / PDG)** | Hung before completion | **`4,896`** each |
+| **Cross-File Reconciliation & Calls** | Skipped (`false`) | **Complete (`true`)** |
+| **Exported Output** | Never completed | **`project.analysis.json` (`13 MiB`) + `4,896` bundles** |
+| **End-to-End Wall Time** | **Hung `> 25 min` (`> 1,500 s`)** | **`29.49 s`** (`user 40.60 s`, `sys 11.11 s`) |
+
+### 6.2 Per-Phase Breakdown (`make test_benchmark DIR=../../curl`, Pure Clang Harness, 1 Measured Run)
+*566/637 files ingested (251 `.h`, 386 `.c`, 412 TUs parsed across 8 threads, 225 `.h` extracted in-TU), 242,741 IR entities, 6,895 types, 2,433 includes, 3,221 CFGs/DFGs/PDGs, 3,222 exported JSON files (`442.80 MiB`), Peak Memory `496.10 MiB`:*
+
+| Pipeline Phase | Wall Time (ms) | % of Core |
+| --- | ---: | ---: |
+| 1. File Discovery & Sort | `7.06 ms` | `0.06%` |
+| 2. Frontend Parse & IR/TU (8 threads; `52.99 s` total thread work) | `8,042.83 ms` | `70.53%` |
+| 3. `#include` Resolution (`2,433` edges) | `27.35 ms` | `0.24%` |
+| 5. CFG Construction (`3,221` CFGs, `35,439` BBs) | `18.84 ms` | `0.17%` |
+| 6. DFG & Alias Fixpoint (`3,221` DFGs, `321,443` arcs) | `319.30 ms` | `2.80%` |
+| 7. PDG Build & Validation (`3,221` PDGs, `475,227` edges) | `282.67 ms` | `2.48%` |
+| 8a. Two-Tier JSON Export (`3,222` files, `442.80 MiB` — `~164 MiB/s`) | `2,700.49 ms` | `23.68%` |
+| **Core Pipeline Total (Wall)** | **`11,403.17 ms` (`11.40 s`)** | **`100.00%`** |
