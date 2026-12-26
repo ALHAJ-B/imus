@@ -3,7 +3,6 @@
 #include "dfg/dfg.h"
 #include "export/analysis_json.h"
 #include "pdg.h"
-#include "pdg_json.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -77,78 +76,6 @@ static void count_project_metrics(
             }
         }
     }
-}
-
-static void export_function_graphs(
-    const IR* ir,
-    const CFGTable* cfgs,
-    const DFGTable* dfgs,
-    const char* output_directory,
-    const char* frontend_name,
-    EntityID function_id
-) {
-    const IREntity* entity = ir_get_entity_const(ir, function_id);
-    const char* function_name = (entity != NULL && entity->name != NULL) ? entity->name : "unknown";
-
-    const CFG* cfg = cfg_table_get_for_function(cfgs, function_id);
-    const DFG* dfg = dfg_table_get_for_function(dfgs, function_id);
-    if (cfg == NULL || dfg == NULL) {
-        return;
-    }
-
-    PDG* pdg = pdg_build_function(ir, cfg, dfg);
-    if (pdg == NULL || pdg_validate(pdg, ir, cfg, dfg, NULL) != 0) {
-        if (pdg) pdg_destroy(pdg);
-        return;
-    }
-
-    size_t data_edges = 0;
-    size_t control_edges = 0;
-    for (size_t i = 0; i < pdg->edge_count; i++) {
-        if (pdg->edges[i].kind == PDG_EDGE_DATA_FLOW) data_edges++;
-        if (pdg->edges[i].kind == PDG_EDGE_CONTROL_DEP) control_edges++;
-    }
-
-    char output_path[PATH_MAX];
-    int path_length = snprintf(
-        output_path,
-        sizeof(output_path),
-        "%s/%s_%s.analysis.json",
-        output_directory,
-        frontend_name,
-        function_name
-    );
-    if (path_length < 0 || (size_t)path_length >= sizeof(output_path)) {
-        fprintf(stderr, "output path is too long for function '%s'\n", function_name);
-        pdg_destroy(pdg);
-        return;
-    }
-
-    FILE* output = fopen(output_path, "w");
-    if (output == NULL) {
-        fprintf(stderr, "could not export analysis graphs to '%s'\n", output_path);
-        pdg_destroy(pdg);
-        return;
-    }
-
-    int write_result = analysis_graphs_write_json(output, ir, cfg, dfg, pdg);
-    int close_result = fclose(output);
-    if (write_result != 0 || close_result != 0) {
-        fprintf(stderr, "failed writing JSON for '%s' to '%s'\n", function_name, output_path);
-    } else {
-        printf(
-            "  Graphs %-20s CFG=%zu DFG=%zu PDG=%zu data=%zu control=%zu -> %s\n",
-            function_name,
-            cfg->block_count,
-            dfg->node_count,
-            pdg->node_count,
-            data_edges,
-            control_edges,
-            output_path
-        );
-    }
-
-    pdg_destroy(pdg);
 }
 
 static int analyze_project(
@@ -293,16 +220,6 @@ static int analyze_project(
            cfg_count,
            dfg_count,
            file_include_table_count(ir_get_include_table_const(ir)));
-
-    if (functions > 0) {
-        printf("  Exporting individual function graphs...\n");
-        for (EntityID eid = 1; eid <= ir_entity_count(ir); eid++) {
-            const IREntity* e = ir_get_entity_const(ir, eid);
-            if (e != NULL && e->type == IR_TYPE_FUNCTION_DEF && e->name != NULL) {
-                export_function_graphs(ir, cfgs, dfgs, output_directory, frontend_name, eid);
-            }
-        }
-    }
 
     /* Build PDGs for all functions and export multi-level two-tier project index */
     size_t max_pdgs = cfg_table_count(cfgs);

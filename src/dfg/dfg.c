@@ -518,12 +518,16 @@ static EntityID dfg_resolve_reference(const IR* ir, EntityID ref_id) {
     if (ref->definition_id != IR_INVALID_ID) {
         return ref->definition_id;
     }
+    if (ref->resolution_state == RES_EXTERNAL) {
+        return IR_INVALID_ID;
+    }
     if (ref->name == NULL || ref->name[0] == '\0') {
         return IR_INVALID_ID;
     }
 
     uint64_t ref_byte = ref->source_range.start_byte;
     EntityID cur_id = ref->parent_id;
+    EntityID tu_id = IR_INVALID_ID;
     FileID ref_file = ref->source_range.file_id;
     size_t guard = 0;
     size_t total = ir_entity_count(ir);
@@ -534,6 +538,7 @@ static EntityID dfg_resolve_reference(const IR* ir, EntityID ref_id) {
             break;
         }
         if (scope->type == IR_TYPE_TRANSLATION_UNIT) {
+            tu_id = cur_id;
             break;
         }
         if (is_lexical_scope(scope->type)) {
@@ -576,8 +581,46 @@ static EntityID dfg_resolve_reference(const IR* ir, EntityID ref_id) {
         guard++;
     }
 
-    /* Same-file global / enum / function fallback */
+    /* Same-file global / enum / function fallback: walk ONLY the enclosing TU's top-level
+     * declarations (O(decls_in_file) instead of O(total_ir_entities) on partial ingestion!) */
     EntityID fallback_decl = IR_INVALID_ID;
+    if (tu_id != IR_INVALID_ID) {
+        for (EntityID c = ir_get_first_child(ir, tu_id);
+             c != IR_INVALID_ID;
+             c = ir_get_next_sibling(ir, c)) {
+            const IREntity* cand = ir_get_entity_const(ir, c);
+            if (cand == NULL) continue;
+            if (cand->type == IR_TYPE_ENUM_DEF) {
+                for (EntityID m = ir_get_first_child(ir, c);
+                     m != IR_INVALID_ID;
+                     m = ir_get_next_sibling(ir, m)) {
+                    const IREntity* me = ir_get_entity_const(ir, m);
+                    if (me != NULL && me->name != NULL && strcmp(me->name, ref->name) == 0) {
+                        return m;
+                    }
+                }
+                continue;
+            }
+            if (cand->name == NULL || strcmp(cand->name, ref->name) != 0) {
+                continue;
+            }
+            if (cand->type == IR_TYPE_GLOBAL_VARIABLE ||
+                cand->type == IR_TYPE_FUNCTION_DEF ||
+                cand->type == IR_TYPE_FUNCTION_DECL) {
+                EntityID def = resolve_definition(ir, cand);
+                if (def != IR_INVALID_ID) {
+                    return def;
+                }
+                if (cand->type != IR_TYPE_FUNCTION_DECL) {
+                    return cand->id;
+                }
+                fallback_decl = cand->id;
+            }
+        }
+        return fallback_decl;
+    }
+
+    /* Legacy fallback only when entity has no enclosing TRANSLATION_UNIT root */
     for (EntityID id = 1; id <= (EntityID)total; id++) {
         const IREntity* cand = ir_get_entity_const(ir, id);
         if (cand == NULL || cand->name == NULL || strcmp(cand->name, ref->name) != 0) {

@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 
 #define EXPORT_PATH_MAX 2048
+#define EXPORT_IO_BUF_SIZE (64U * 1024U)
+#define EXPORT_SNIPPET_MAX_BYTES 2047U
 
 AnalysisExportOptions analysis_export_default_options(void) {
     AnalysisExportOptions opts = {
@@ -25,31 +27,52 @@ AnalysisExportOptions analysis_export_default_options(void) {
  * JSON & Enum String Helpers
  * ============================================================================ */
 
-static void write_json_string(FILE* out, const char* value) {
+static void write_json_string_n(FILE* out, const char* value, size_t len) {
     if (value == NULL) {
         fputs("null", out);
         return;
     }
     fputc('"', out);
-    for (const unsigned char* p = (const unsigned char*)value; *p != '\0'; p++) {
-        switch (*p) {
-            case '"': fputs("\\\"", out); break;
-            case '\\': fputs("\\\\", out); break;
-            case '\b': fputs("\\b", out); break;
-            case '\f': fputs("\\f", out); break;
-            case '\n': fputs("\\n", out); break;
-            case '\r': fputs("\\r", out); break;
-            case '\t': fputs("\\t", out); break;
+    const unsigned char* p = (const unsigned char*)value;
+    const unsigned char* end = p + len;
+    const unsigned char* run_start = p;
+
+    while (p < end) {
+        unsigned char c = *p;
+        if (c >= 0x20 && c != '"' && c != '\\') {
+            p++;
+            continue;
+        }
+        if (p > run_start) {
+            fwrite(run_start, 1, (size_t)(p - run_start), out);
+        }
+        switch (c) {
+            case '"':  fwrite("\\\"", 1, 2, out); break;
+            case '\\': fwrite("\\\\", 1, 2, out); break;
+            case '\b': fwrite("\\b", 1, 2, out); break;
+            case '\f': fwrite("\\f", 1, 2, out); break;
+            case '\n': fwrite("\\n", 1, 2, out); break;
+            case '\r': fwrite("\\r", 1, 2, out); break;
+            case '\t': fwrite("\\t", 1, 2, out); break;
             default:
-                if (*p < 0x20) {
-                    fprintf(out, "\\u%04x", (unsigned)*p);
-                } else {
-                    fputc((int)*p, out);
-                }
+                fprintf(out, "\\u%04x", (unsigned)c);
                 break;
         }
+        p++;
+        run_start = p;
+    }
+    if (p > run_start) {
+        fwrite(run_start, 1, (size_t)(p - run_start), out);
     }
     fputc('"', out);
+}
+
+static void write_json_string(FILE* out, const char* value) {
+    if (value == NULL) {
+        fputs("null", out);
+        return;
+    }
+    write_json_string_n(out, value, strlen(value));
 }
 
 static const char* provenance_name(IRProvenance prov) {
@@ -279,11 +302,162 @@ static void write_source_range_val(FILE* out, SourceRange range) {
     );
 }
 
-static void write_source_text_for_range(FILE* out, const IR* ir, SourceRange range) {
+/* ============================================================================
+ * Read-Once Source File Cache with O(1) Line-Offset Table of Contents
+ * ============================================================================ */
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t* line_offsets; /* line_count + 1 entries: line L (1-based) spans [line_offsets[L-1], line_offsets[L]) */
+    size_t line_count;
+    bool loaded;
+    bool open_failed;
+} SourceFileEntry;
+
+typedef struct {
+    SourceFileEntry* entries; /* Indexed by FileID (1 .. capacity - 1) */
+    size_t capacity;
+} SourceFileCache;
+
+static int source_file_cache_init(SourceFileCache* cache, size_t max_file_id) {
+    cache->entries = NULL;
+    cache->capacity = 0;
+    size_t cap = max_file_id + 1;
+    cache->entries = (SourceFileEntry*)calloc(cap, sizeof(SourceFileEntry));
+    if (cache->entries == NULL) {
+        return -1;
+    }
+    cache->capacity = cap;
+    return 0;
+}
+
+static void source_file_cache_destroy(SourceFileCache* cache) {
+    if (cache == NULL) return;
+    if (cache->entries != NULL) {
+        for (size_t i = 0; i < cache->capacity; i++) {
+            free(cache->entries[i].data);
+            free(cache->entries[i].line_offsets);
+        }
+        free(cache->entries);
+    }
+    cache->entries = NULL;
+    cache->capacity = 0;
+}
+
+static const SourceFileEntry* source_file_cache_get(
+    SourceFileCache* cache,
+    const IR* ir,
+    FileID fid
+) {
+    if (cache == NULL || cache->entries == NULL ||
+        fid == IR_INVALID_FILE_ID || (size_t)fid >= cache->capacity) {
+        return NULL;
+    }
+
+    SourceFileEntry* entry = &cache->entries[fid];
+    if (entry->loaded) {
+        return entry->open_failed ? NULL : entry;
+    }
+    entry->loaded = true;
+
+    const char* path = ir_get_file_path(ir, fid);
+    FILE* fp = path != NULL ? fopen(path, "rb") : NULL;
+    if (fp == NULL) {
+        entry->open_failed = true;
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        entry->open_failed = true;
+        return NULL;
+    }
+    long sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        entry->open_failed = true;
+        return NULL;
+    }
+
+    size_t file_len = (size_t)sz;
+    char* buf = (char*)malloc(file_len + 1);
+    if (buf == NULL) {
+        fclose(fp);
+        entry->open_failed = true;
+        return NULL;
+    }
+    size_t nread = file_len > 0 ? fread(buf, 1, file_len, fp) : 0;
+    fclose(fp);
+    buf[nread] = '\0';
+
+    /* Build line_offsets[] table of contents in one single linear pass */
+    size_t nl_count = 0;
+    for (size_t i = 0; i < nread; i++) {
+        if (buf[i] == '\n') nl_count++;
+    }
+    size_t line_count = (nread == 0)
+        ? 0
+        : (buf[nread - 1] == '\n' ? nl_count : nl_count + 1);
+
+    size_t* offsets = (size_t*)malloc((line_count + 1) * sizeof(size_t));
+    if (offsets == NULL) {
+        free(buf);
+        entry->open_failed = true;
+        return NULL;
+    }
+
+    size_t cur_line = 0;
+    offsets[0] = 0;
+    for (size_t i = 0; i < nread; i++) {
+        if (buf[i] == '\n') {
+            cur_line++;
+            offsets[cur_line] = i + 1;
+        }
+    }
+    offsets[line_count] = nread;
+
+    entry->data = buf;
+    entry->len = nread;
+    entry->line_offsets = offsets;
+    entry->line_count = line_count;
+    return entry;
+}
+
+static void write_source_text_for_range(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    SourceRange range
+) {
     if (range.file_id == IR_INVALID_FILE_ID || range.start_line == 0 || range.end_line < range.start_line) {
         fputs("null", out);
         return;
     }
+
+    if (cache != NULL) {
+        const SourceFileEntry* entry = source_file_cache_get(cache, ir, range.file_id);
+        if (entry == NULL || entry->line_count == 0 || (size_t)range.start_line > entry->line_count) {
+            fputs("null", out);
+            return;
+        }
+        size_t start_off = entry->line_offsets[range.start_line - 1];
+        size_t clamped_end_line = (size_t)range.end_line <= entry->line_count
+            ? (size_t)range.end_line
+            : entry->line_count;
+        size_t end_off = entry->line_offsets[clamped_end_line];
+        if (end_off <= start_off) {
+            fputs("null", out);
+            return;
+        }
+        size_t slice_len = end_off - start_off;
+        if (slice_len > EXPORT_SNIPPET_MAX_BYTES) {
+            slice_len = EXPORT_SNIPPET_MAX_BYTES;
+        }
+        write_json_string_n(out, entry->data + start_off, slice_len);
+        return;
+    }
+
+    /* Fallback for standalone analysis_write_function_bundle_json() calls without a shared cache */
     const char* path = ir_get_file_path(ir, range.file_id);
     FILE* source = path != NULL ? fopen(path, "r") : NULL;
     if (source == NULL) {
@@ -602,25 +776,115 @@ static bool is_call_shadowed_by_local(const IR* ir, const IREntity* call_ent, En
     return false;
 }
 
-static EntityID find_matching_unresolved_decl(
+typedef struct {
+    const char* name;
+    uint64_t hash;
+    EntityID* ids;
+    size_t count;
+    size_t cap;
+} ExportDeclBucket;
+
+typedef struct {
+    ExportDeclBucket* buckets;
+    size_t cap;
+    size_t used;
+} ExportFuncDeclIndex;
+
+static uint64_t export_fnv1a(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void export_func_decl_index_destroy(ExportFuncDeclIndex* idx) {
+    if (idx == NULL) return;
+    if (idx->buckets != NULL) {
+        for (size_t i = 0; i < idx->cap; i++) {
+            free(idx->buckets[i].ids);
+        }
+        free(idx->buckets);
+    }
+    idx->buckets = NULL;
+    idx->cap = 0;
+    idx->used = 0;
+}
+
+static int export_func_decl_index_insert(ExportFuncDeclIndex* idx, const char* name, EntityID id) {
+    if (name == NULL || name[0] == '\0') return 0;
+    if (idx->cap == 0 || (idx->used + 1) * 10 >= idx->cap * 7) {
+        size_t new_cap = (idx->cap == 0) ? 256 : (idx->cap * 2);
+        ExportDeclBucket* nb = (ExportDeclBucket*)calloc(new_cap, sizeof(ExportDeclBucket));
+        if (nb == NULL) return -1;
+        size_t mask = new_cap - 1;
+        for (size_t i = 0; i < idx->cap; i++) {
+            if (idx->buckets[i].name == NULL) continue;
+            size_t pos = (size_t)(idx->buckets[i].hash & mask);
+            while (nb[pos].name != NULL) pos = (pos + 1) & mask;
+            nb[pos] = idx->buckets[i];
+        }
+        free(idx->buckets);
+        idx->buckets = nb;
+        idx->cap = new_cap;
+    }
+    uint64_t h = export_fnv1a(name);
+    size_t mask = idx->cap - 1;
+    size_t pos = (size_t)(h & mask);
+    while (idx->buckets[pos].name != NULL) {
+        if (idx->buckets[pos].hash == h && strcmp(idx->buckets[pos].name, name) == 0) break;
+        pos = (pos + 1) & mask;
+    }
+    ExportDeclBucket* b = &idx->buckets[pos];
+    if (b->name == NULL) {
+        b->name = name;
+        b->hash = h;
+        idx->used++;
+    }
+    if (b->count == b->cap) {
+        size_t ncap = (b->cap == 0) ? 4 : (b->cap * 2);
+        EntityID* grown = (EntityID*)realloc(b->ids, ncap * sizeof(EntityID));
+        if (grown == NULL) return -1;
+        b->ids = grown;
+        b->cap = ncap;
+    }
+    b->ids[b->count++] = id;
+    return 0;
+}
+
+static EntityID find_matching_unresolved_decl_indexed(
     const IR* ir,
+    const ExportFuncDeclIndex* decl_idx,
     FileID caller_file_id,
     const char* callee_name
 ) {
-    if (callee_name == NULL || callee_name[0] == '\0') {
+    if (decl_idx == NULL || decl_idx->cap == 0 || callee_name == NULL || callee_name[0] == '\0') {
         return IR_INVALID_ID;
     }
-    size_t count = ir_entity_count(ir);
+    uint64_t h = export_fnv1a(callee_name);
+    size_t mask = decl_idx->cap - 1;
+    size_t pos = (size_t)(h & mask);
+    const ExportDeclBucket* bucket = NULL;
+    while (decl_idx->buckets[pos].name != NULL) {
+        if (decl_idx->buckets[pos].hash == h &&
+            strcmp(decl_idx->buckets[pos].name, callee_name) == 0) {
+            bucket = &decl_idx->buckets[pos];
+            break;
+        }
+        pos = (pos + 1) & mask;
+    }
+    if (bucket == NULL) {
+        return IR_INVALID_ID;
+    }
+
     EntityID same_file_match = IR_INVALID_ID;
     EntityID ext_match = IR_INVALID_ID;
     size_t ext_matches = 0;
 
-    for (EntityID id = 1; id <= (EntityID)count; id++) {
-        const IREntity* e = ir_get_entity_const(ir, id);
-        if (e == NULL || e->type != IR_TYPE_FUNCTION_DECL ||
-            e->name == NULL || strcmp(e->name, callee_name) != 0) {
-            continue;
-        }
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* e = ir_get_entity_const(ir, bucket->ids[bi]);
+        if (e == NULL) continue;
         if (e->source_range.file_id == caller_file_id) {
             same_file_match = e->id;
             break;
@@ -904,6 +1168,46 @@ int analysis_write_project_index_json(
         pdg_avail ? "true" : "false"
     );
 
+    /* Pre-tally per-file TU status, symbol counts, and function counts in a single O(N) pass */
+    const char** file_status = NULL;
+    size_t* file_sym_counts = NULL;
+    size_t* file_fn_counts = NULL;
+    if (file_count > 0) {
+        file_status = (const char**)malloc((file_count + 1) * sizeof(const char*));
+        file_sym_counts = (size_t*)calloc(file_count + 1, sizeof(size_t));
+        file_fn_counts = (size_t*)calloc(file_count + 1, sizeof(size_t));
+        if (file_status == NULL || file_sym_counts == NULL || file_fn_counts == NULL) {
+            free((void*)file_status);
+            free(file_sym_counts);
+            free(file_fn_counts);
+            dir_tree_destroy(&dir_tree);
+            return -1;
+        }
+        for (FileID fid = 0; fid <= (FileID)file_count; fid++) {
+            file_status[fid] = "FAILED";
+        }
+        for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
+            const IREntity* e = ir_get_entity_const(ir, eid);
+            if (e == NULL) {
+                continue;
+            }
+            FileID fid = e->source_range.file_id;
+            if (fid == IR_INVALID_FILE_ID || fid > (FileID)file_count) {
+                continue;
+            }
+            if (e->type == IR_TYPE_TRANSLATION_UNIT) {
+                file_status[fid] = e->status == IR_STATUS_VALID ? "VALID"
+                    : e->status == IR_STATUS_PARTIAL ? "PARTIAL"
+                    : "FAILED";
+            } else if (is_project_symbol_entity(ir, e)) {
+                file_sym_counts[fid]++;
+                if (e->type == IR_TYPE_FUNCTION_DEF) {
+                    file_fn_counts[fid]++;
+                }
+            }
+        }
+    }
+
     /* Write files[] and populate directory tree */
     fputs("},\"files\":[", output);
     for (FileID fid = 1; fid <= (FileID)file_count; fid++) {
@@ -913,27 +1217,14 @@ int analysis_write_project_index_json(
         compute_relative_path(raw_path, opts.project_root, rel_path, sizeof(rel_path));
         split_dir_and_base(rel_path, dir_path, sizeof(dir_path));
 
-        const char* status_str = "FAILED";
-        size_t sym_count = 0;
-        size_t fn_count = 0;
-        for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
-            const IREntity* e = ir_get_entity_const(ir, eid);
-            if (e == NULL || e->source_range.file_id != fid) {
-                continue;
-            }
-            if (e->type == IR_TYPE_TRANSLATION_UNIT) {
-                status_str = e->status == IR_STATUS_VALID ? "VALID"
-                    : e->status == IR_STATUS_PARTIAL ? "PARTIAL"
-                    : "FAILED";
-            } else if (is_project_symbol_entity(ir, e)) {
-                sym_count++;
-                if (e->type == IR_TYPE_FUNCTION_DEF) {
-                    fn_count++;
-                }
-            }
-        }
+        const char* status_str = file_status[fid];
+        size_t sym_count = file_sym_counts[fid];
+        size_t fn_count = file_fn_counts[fid];
 
         if (dir_tree_add_file(&dir_tree, dir_path, fid, fn_count) != 0) {
+            free((void*)file_status);
+            free(file_sym_counts);
+            free(file_fn_counts);
             dir_tree_destroy(&dir_tree);
             return -1;
         }
@@ -968,6 +1259,9 @@ int analysis_write_project_index_json(
         }
         fputs("]}", output);
     }
+    free((void*)file_status);
+    free(file_sym_counts);
+    free(file_fn_counts);
 
     /* Write directories[] (Level-2 derived modules) */
     fputs("],\"directories\":[", output);
@@ -1149,6 +1443,23 @@ int analysis_write_project_index_json(
         }
     }
 
+    /* Pre-index IR_TYPE_FUNCTION_DECL by name for O(1) unresolved call matching */
+    ExportFuncDeclIndex func_decl_idx = {0};
+    if (opts.calls_resolved) {
+        for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
+            const IREntity* e = ir_get_entity_const(ir, eid);
+            if (e != NULL && e->type == IR_TYPE_FUNCTION_DECL &&
+                e->name != NULL && e->name[0] != '\0') {
+                if (export_func_decl_index_insert(&func_decl_idx, e->name, eid) != 0) {
+                    export_func_decl_index_destroy(&func_decl_idx);
+                    free(sym_edges.items);
+                    free(file_edges.items);
+                    return -1;
+                }
+            }
+        }
+    }
+
     /* Second pass over statements/expressions for UNRESOLVED/INDIRECT calls and GLOBAL/FUNC references */
     for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
         const IREntity* e = ir_get_entity_const(ir, eid);
@@ -1164,16 +1475,18 @@ int analysis_write_project_index_json(
                     const char* tname = (e->name != NULL && e->name[0] != '\0') ? e->name : "<indirect>";
                     if (symbol_edge_list_add(
                             &sym_edges, caller_id, IR_INVALID_ID, tname, "INDIRECT_CALL", "UNRESOLVED", e->source_range, false) != 0) {
+                        export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);
                         return -1;
                     }
                 } else {
-                    EntityID decl_target = find_matching_unresolved_decl(
-                        ir, caller->source_range.file_id, e->name
+                    EntityID decl_target = find_matching_unresolved_decl_indexed(
+                        ir, &func_decl_idx, caller->source_range.file_id, e->name
                     );
                     if (symbol_edge_list_add(
                             &sym_edges, caller_id, decl_target, e->name, "UNRESOLVED_CALL", "UNRESOLVED", e->source_range, false) != 0) {
+                        export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);
                         return -1;
@@ -1196,6 +1509,7 @@ int analysis_write_project_index_json(
                 if (rkind != NULL) {
                     if (symbol_edge_list_add(
                             &sym_edges, owner_id, target->id, NULL, rkind, "CONFIRMED", e->source_range, true) != 0) {
+                        export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);
                         return -1;
@@ -1204,6 +1518,7 @@ int analysis_write_project_index_json(
             }
         }
     }
+    export_func_decl_index_destroy(&func_decl_idx);
 
     /* Serialize symbol_edges[] and roll up cross-file edges into file_edges[] */
     fputs("],\"symbol_edges\":[", output);
@@ -1262,74 +1577,181 @@ int analysis_write_project_index_json(
  * 2. Function Bundle Serializer (`functions/fn_<EntityID>.json`)
  * ============================================================================ */
 
-static bool entity_belongs_to_function(const IR* ir, EntityID entity_id, EntityID function_id) {
-    if (entity_id == function_id) {
-        return true;
-    }
-    size_t max_steps = ir_entity_count(ir);
-    EntityID cur = entity_id;
-    size_t steps = 0;
-    while (cur != IR_INVALID_ID && steps <= max_steps) {
-        const IREntity* e = ir_get_entity_const(ir, cur);
-        if (e == NULL) return false;
-        if (e->parent_id == function_id) return true;
-        cur = e->parent_id;
-        steps++;
-    }
-    return false;
+static int cmp_entity_id_asc(const void* a, const void* b) {
+    EntityID ea = *(const EntityID*)a;
+    EntityID eb = *(const EntityID*)b;
+    if (ea < eb) return -1;
+    if (ea > eb) return 1;
+    return 0;
 }
 
-static bool entity_referenced_in_graphs(
-    EntityID sym_id,
+static bool entity_id_list_push(EntityID** list, size_t* count, size_t* cap, EntityID id) {
+    if (id == IR_INVALID_ID) {
+        return true;
+    }
+    if (*count == *cap) {
+        size_t next_cap = (*cap == 0) ? 32 : (*cap * 2);
+        EntityID* next = (EntityID*)realloc(*list, next_cap * sizeof(EntityID));
+        if (next == NULL) {
+            return false;
+        }
+        *list = next;
+        *cap = next_cap;
+    }
+    (*list)[(*count)++] = id;
+    return true;
+}
+
+static bool is_graph_ref_bundle_symbol(const IR* ir, EntityID id) {
+    const IREntity* e = ir_get_entity_const(ir, id);
+    if (e == NULL || e->name == NULL || e->name[0] == '\0') {
+        return false;
+    }
+    switch (e->type) {
+        case IR_TYPE_FUNCTION_DEF:
+        case IR_TYPE_FUNCTION_DECL:
+        case IR_TYPE_GLOBAL_VARIABLE:
+        case IR_TYPE_ENUM_MEMBER:
+        case IR_TYPE_FIELD:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/*
+ * Collects the exact same sorted, deduplicated EntityIDs that a full
+ * 1..ir_entity_count(ir) scan with is_function_bundle_symbol() would produce,
+ * in O(function_subtree + graph_nodes) instead of O(N_entities * graph_nodes).
+ */
+static int collect_function_bundle_symbols(
+    const IR* ir,
+    EntityID function_id,
     const DFG* dfg,
-    const PDG* pdg
+    const PDG* pdg,
+    EntityID** out_ids,
+    size_t* out_count
 ) {
+    *out_ids = NULL;
+    *out_count = 0;
+
+    EntityID* ids = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+
+    /* 1. The function itself */
+    const IREntity* fn_e = ir_get_entity_const(ir, function_id);
+    if (fn_e != NULL && fn_e->name != NULL && fn_e->name[0] != '\0' &&
+        fn_e->type == IR_TYPE_FUNCTION_DEF) {
+        if (!entity_id_list_push(&ids, &count, &cap, function_id)) {
+            free(ids);
+            return -1;
+        }
+    }
+
+    /* 2. Local parameters and variables in function_id's LCRS subtree */
+    EntityID* stack = NULL;
+    size_t stack_len = 0;
+    size_t stack_cap = 0;
+    EntityID first_child = ir_get_first_child(ir, function_id);
+    if (first_child != IR_INVALID_ID) {
+        if (!entity_id_list_push(&stack, &stack_len, &stack_cap, first_child)) {
+            free(ids);
+            free(stack);
+            return -1;
+        }
+        while (stack_len > 0) {
+            EntityID cur = stack[--stack_len];
+            EntityID next_sib = ir_get_next_sibling(ir, cur);
+            if (next_sib != IR_INVALID_ID) {
+                if (!entity_id_list_push(&stack, &stack_len, &stack_cap, next_sib)) {
+                    free(ids);
+                    free(stack);
+                    return -1;
+                }
+            }
+            const IREntity* e = ir_get_entity_const(ir, cur);
+            if (e != NULL && e->name != NULL && e->name[0] != '\0' &&
+                (e->type == IR_TYPE_PARAMETER || e->type == IR_TYPE_VARIABLE)) {
+                if (!entity_id_list_push(&ids, &count, &cap, cur)) {
+                    free(ids);
+                    free(stack);
+                    return -1;
+                }
+            }
+            EntityID child = ir_get_first_child(ir, cur);
+            if (child != IR_INVALID_ID) {
+                if (!entity_id_list_push(&stack, &stack_len, &stack_cap, child)) {
+                    free(ids);
+                    free(stack);
+                    return -1;
+                }
+            }
+        }
+    }
+    free(stack);
+
+    /* 3. Non-local symbols referenced by this function's DFG or PDG */
     if (dfg != NULL) {
         for (size_t i = 0; i < dfg->node_count; i++) {
-            if (dfg->nodes[i].variable_id == sym_id || dfg->nodes[i].ir_entity_id == sym_id) {
-                return true;
+            EntityID vid = dfg->nodes[i].variable_id;
+            EntityID eid = dfg->nodes[i].ir_entity_id;
+            if (vid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, vid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, vid)) {
+                    free(ids);
+                    return -1;
+                }
+            }
+            if (eid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, eid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, eid)) {
+                    free(ids);
+                    return -1;
+                }
             }
         }
         for (size_t i = 0; i < dfg->location_count; i++) {
-            if (dfg->locations[i].base_entity_id == sym_id) {
-                return true;
+            EntityID bid = dfg->locations[i].base_entity_id;
+            if (bid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, bid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, bid)) {
+                    free(ids);
+                    return -1;
+                }
             }
         }
     }
     if (pdg != NULL) {
         for (size_t i = 0; i < pdg->node_count; i++) {
-            if (pdg->nodes[i].variable_id == sym_id || pdg->nodes[i].ir_entity_id == sym_id) {
-                return true;
+            EntityID vid = pdg->nodes[i].variable_id;
+            EntityID eid = pdg->nodes[i].ir_entity_id;
+            if (vid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, vid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, vid)) {
+                    free(ids);
+                    return -1;
+                }
+            }
+            if (eid != IR_INVALID_ID && is_graph_ref_bundle_symbol(ir, eid)) {
+                if (!entity_id_list_push(&ids, &count, &cap, eid)) {
+                    free(ids);
+                    return -1;
+                }
             }
         }
     }
-    return false;
-}
 
-static bool is_function_bundle_symbol(
-    const IR* ir,
-    const IREntity* entity,
-    EntityID function_id,
-    const DFG* dfg,
-    const PDG* pdg
-) {
-    if (entity == NULL || entity->name == NULL || entity->name[0] == '\0') {
-        return false;
+    if (count > 1) {
+        qsort(ids, count, sizeof(EntityID), cmp_entity_id_asc);
+        size_t unique = 1;
+        for (size_t i = 1; i < count; i++) {
+            if (ids[i] != ids[unique - 1]) {
+                ids[unique++] = ids[i];
+            }
+        }
+        count = unique;
     }
-    switch (entity->type) {
-        case IR_TYPE_PARAMETER:
-        case IR_TYPE_VARIABLE:
-            return entity_belongs_to_function(ir, entity->id, function_id);
-        case IR_TYPE_FUNCTION_DEF:
-            return entity->id == function_id || entity_referenced_in_graphs(entity->id, dfg, pdg);
-        case IR_TYPE_FUNCTION_DECL:
-        case IR_TYPE_GLOBAL_VARIABLE:
-        case IR_TYPE_ENUM_MEMBER:
-        case IR_TYPE_FIELD:
-            return entity_referenced_in_graphs(entity->id, dfg, pdg);
-        default:
-            return false;
-    }
+
+    *out_ids = ids;
+    *out_count = count;
+    return 0;
 }
 
 static SourceRange compute_cfg_block_range(const IR* ir, const BasicBlock* block) {
@@ -1399,7 +1821,13 @@ static void write_function_group_node(
     fputc('}', out);
 }
 
-static void write_bundle_cfg(FILE* out, const IR* ir, const CFG* cfg, const DFG* dfg) {
+static void write_bundle_cfg(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    const CFG* cfg,
+    const DFG* dfg
+) {
     bool has_unresolved_edge = false;
     for (size_t i = 0; i < cfg->edge_count; i++) {
         if (cfg->edges[i].target == BB_INVALID_ID) {
@@ -1470,7 +1898,7 @@ static void write_bundle_cfg(FILE* out, const IR* ir, const CFG* cfg, const DFG*
         fputs("],\"source_range\":", out);
         write_source_range_val(out, block_range);
         fputs(",\"source_text\":", out);
-        write_source_text_for_range(out, ir, block_range);
+        write_source_text_for_range(out, ir, cache, block_range);
         fputc('}', out);
     }
 
@@ -1508,7 +1936,12 @@ static void write_bundle_cfg(FILE* out, const IR* ir, const CFG* cfg, const DFG*
     fputs("]}", out);
 }
 
-static void write_bundle_dfg(FILE* out, const IR* ir, const DFG* dfg) {
+static void write_bundle_dfg(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    const DFG* dfg
+) {
     uint32_t group_id = (uint32_t)dfg->node_count + 1;
     fprintf(out, "{\"graph_kind\":\"DFG\",\"status\":\"%s\",\"entities\":[", dfg_status_name(dfg->status));
     write_function_group_node(out, group_id, ir, dfg->function_id);
@@ -1549,7 +1982,7 @@ static void write_bundle_dfg(FILE* out, const IR* ir, const DFG* dfg) {
         if (origin != NULL) write_source_range_val(out, origin->source_range);
         else fputs("null", out);
         fputs(",\"source_text\":", out);
-        if (origin != NULL) write_source_text_for_range(out, ir, origin->source_range);
+        if (origin != NULL) write_source_text_for_range(out, ir, cache, origin->source_range);
         else fputs("null", out);
         fputc('}', out);
     }
@@ -1612,7 +2045,12 @@ static void write_pdg_node_label(FILE* out, const IR* ir, const PDGNode* node) {
     write_json_string(out, name);
 }
 
-static void write_bundle_pdg(FILE* out, const IR* ir, const PDG* pdg) {
+static void write_bundle_pdg(
+    FILE* out,
+    const IR* ir,
+    SourceFileCache* cache,
+    const PDG* pdg
+) {
     uint32_t group_id = (uint32_t)pdg->node_count + 1;
     fprintf(out, "{\"graph_kind\":\"PDG\",\"status\":\"%s\",\"entities\":[", pdg_status_name(pdg->status));
     write_function_group_node(out, group_id, ir, pdg->function_id);
@@ -1652,7 +2090,7 @@ static void write_bundle_pdg(FILE* out, const IR* ir, const PDG* pdg) {
         if (origin != NULL) write_source_range_val(out, origin->source_range);
         else fputs("null", out);
         fputs(",\"source_text\":", out);
-        if (origin != NULL) write_source_text_for_range(out, ir, origin->source_range);
+        if (origin != NULL) write_source_text_for_range(out, ir, cache, origin->source_range);
         else fputs("null", out);
         fputc('}', out);
     }
@@ -1686,9 +2124,10 @@ static void write_bundle_pdg(FILE* out, const IR* ir, const PDG* pdg) {
     fputs("]}", out);
 }
 
-int analysis_write_function_bundle_json(
+static int analysis_write_function_bundle_json_cached(
     FILE* output,
     const IR* ir,
+    SourceFileCache* cache,
     EntityID function_id,
     const CFG* cfg,
     const DFG* dfg,
@@ -1744,15 +2183,17 @@ int analysis_write_function_bundle_json(
 
     /* Scoped symbols[] for this function */
     fputs("},\"symbols\":[", output);
-    bool first_sym = true;
-    size_t entity_count = ir_entity_count(ir);
-    for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
-        const IREntity* e = ir_get_entity_const(ir, eid);
-        if (!is_function_bundle_symbol(ir, e, function_id, dfg, pdg)) {
+    EntityID* sym_ids = NULL;
+    size_t sym_count = 0;
+    if (collect_function_bundle_symbols(ir, function_id, dfg, pdg, &sym_ids, &sym_count) != 0) {
+        return -1;
+    }
+    for (size_t si = 0; si < sym_count; si++) {
+        const IREntity* e = ir_get_entity_const(ir, sym_ids[si]);
+        if (e == NULL) {
             continue;
         }
-        if (!first_sym) fputc(',', output);
-        first_sym = false;
+        if (si != 0) fputc(',', output);
 
         char tbuf[256] = {0};
         if (e->type_id != TYPE_INVALID_ID) {
@@ -1773,6 +2214,7 @@ int analysis_write_function_bundle_json(
         write_source_range_val(output, e->source_range);
         fputc('}', output);
     }
+    free(sym_ids);
 
     /* Abstract memory_locations[] from DFG */
     fputs("],\"memory_locations\":[", output);
@@ -1831,23 +2273,34 @@ int analysis_write_function_bundle_json(
     bool first_graph = true;
     if (cfg != NULL) {
         fputs("\"CFG\":", output);
-        write_bundle_cfg(output, ir, cfg, dfg);
+        write_bundle_cfg(output, ir, cache, cfg, dfg);
         first_graph = false;
     }
     if (dfg != NULL) {
         if (!first_graph) fputc(',', output);
         fputs("\"DFG\":", output);
-        write_bundle_dfg(output, ir, dfg);
+        write_bundle_dfg(output, ir, cache, dfg);
         first_graph = false;
     }
     if (pdg != NULL) {
         if (!first_graph) fputc(',', output);
         fputs("\"PDG\":", output);
-        write_bundle_pdg(output, ir, pdg);
+        write_bundle_pdg(output, ir, cache, pdg);
         first_graph = false;
     }
     fputs("}}\n", output);
     return ferror(output) ? -1 : 0;
+}
+
+int analysis_write_function_bundle_json(
+    FILE* output,
+    const IR* ir,
+    EntityID function_id,
+    const CFG* cfg,
+    const DFG* dfg,
+    const PDG* pdg
+) {
+    return analysis_write_function_bundle_json_cached(output, ir, NULL, function_id, cfg, dfg, pdg);
 }
 
 /* ============================================================================
@@ -1904,16 +2357,28 @@ int analysis_export_directory(
         return -1;
     }
 
+    char* io_buf = (char*)malloc(EXPORT_IO_BUF_SIZE);
+
     FILE* index_fp = fopen(index_path, "w");
     if (index_fp == NULL) {
+        free(io_buf);
         return -1;
+    }
+    if (io_buf != NULL) {
+        (void)setvbuf(index_fp, io_buf, _IOFBF, EXPORT_IO_BUF_SIZE);
     }
     int idx_rc = analysis_write_project_index_json(
         index_fp, ir, tus, cfgs, dfgs, pdgs, pdg_count, options
     );
     if (fclose(index_fp) != 0 || idx_rc != 0) {
+        free(io_buf);
         return -1;
     }
+
+    SourceFileCache src_cache = {0};
+    SourceFileCache* cache_ptr = source_file_cache_init(&src_cache, ir_file_count(ir)) == 0
+        ? &src_cache
+        : NULL;
 
     size_t entity_count = ir_entity_count(ir);
     for (EntityID eid = 1; eid <= (EntityID)entity_count; eid++) {
@@ -1937,17 +2402,28 @@ int analysis_export_directory(
             eid
         );
         if (blen < 0 || (size_t)blen >= sizeof(bundle_path)) {
+            source_file_cache_destroy(&src_cache);
+            free(io_buf);
             return -1;
         }
         FILE* bfp = fopen(bundle_path, "w");
         if (bfp == NULL) {
+            source_file_cache_destroy(&src_cache);
+            free(io_buf);
             return -1;
         }
-        int brc = analysis_write_function_bundle_json(bfp, ir, eid, cfg, dfg, pdg);
+        if (io_buf != NULL) {
+            (void)setvbuf(bfp, io_buf, _IOFBF, EXPORT_IO_BUF_SIZE);
+        }
+        int brc = analysis_write_function_bundle_json_cached(bfp, ir, cache_ptr, eid, cfg, dfg, pdg);
         if (fclose(bfp) != 0 || brc != 0) {
+            source_file_cache_destroy(&src_cache);
+            free(io_buf);
             return -1;
         }
     }
 
+    source_file_cache_destroy(&src_cache);
+    free(io_buf);
     return 0;
 }

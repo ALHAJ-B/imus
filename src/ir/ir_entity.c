@@ -36,6 +36,7 @@ void ir_entity_init(
     entity->name = name;
     entity->parent_id = parent_id;
     entity->definition_id = IR_INVALID_ID;
+    entity->resolution_state = RES_UNCHECKED;
 
     /* Initialize tree pointers to sentinel value (IR_INVALID_ID == 0).
      * These will be linked when child entities are added to the IR container. */

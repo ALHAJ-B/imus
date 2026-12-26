@@ -13,6 +13,7 @@ typedef struct {
     EntityID first_child;       /* Left-child: first child in containment tree */
     EntityID next_sibling;      /* Right-sibling: next sibling under same parent */
     EntityID definition_id;
+    ResolutionState resolution_state; /* Explicit 3-state resolution stamp */
     IREdgeArray relations;           /* a dynamic array showing realtions between entities*/
     IRType type;
     TypeID type_id;                  /* Interned declared type; canonical form is in TypeTable */

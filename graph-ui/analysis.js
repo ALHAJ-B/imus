@@ -1,5 +1,7 @@
 const svgNs = "http://www.w3.org/2000/svg";
 const canvas = document.getElementById("canvas");
+const matrixCanvas = document.getElementById("matrix-canvas");
+const matrixTooltip = document.getElementById("matrix-tooltip");
 const viewport = document.getElementById("viewport");
 const inspector = document.getElementById("inspector");
 const statusEl = document.getElementById("status");
@@ -7,6 +9,7 @@ const emptyEl = document.getElementById("empty");
 const pageTitle = document.getElementById("page-title");
 const levelPill = document.getElementById("level-pill");
 const graphSelect = document.getElementById("graph-kind");
+const viewMode = document.getElementById("view-mode");
 const edgeFilter = document.getElementById("edge-filter");
 const labelMode = document.getElementById("label-mode");
 const fileInput = document.getElementById("file-input");
@@ -45,9 +48,18 @@ const app = {
   history: [],                /* Stack of saved view + viewport snapshots */
 
   /* Active rendered graph model */
+  lastModel: null,            /* Most recent model passed to renderGraphModel() */
+  activeRepresentation: "node-link", /* "node-link" | "focus-grid" | "matrix" */
+  matrixState: null,          /* Active DSM canvas state when activeRepresentation === "matrix" */
   renderedGraph: null,        /* { nodes: Map, edges: Map, rawNodes: [], rawEdges: [] } */
   nodeElements: new Map(),
+  edgeElements: new Map(),    /* Map<edgeId, { paths: [], labels: [] }> */
+  outgoingAdj: new Map(),     /* Map<nodeId, Edge[]> */
+  incomingAdj: new Map(),     /* Map<nodeId, Edge[]> */
   nodePositions: new Map(),
+  pinnedNodeId: null,         /* Click-pinned node ID for transitive focus highlight */
+  hoveredNodeId: null,        /* Hover-preview node ID (ignored while pinnedNodeId is set) */
+  didDrag: false,
   transform: { x: 0, y: 0, scale: 1 },
   panStart: null
 };
@@ -510,39 +522,90 @@ function buildModuleInternalGraph(dirId) {
     entityKind: "DIRECTORY"
   }];
 
-  const internalFiles = (p.files || []).filter(f => isPathUnderDir(f.dir_path, dir.path));
-  const internalSet = new Set(internalFiles.map(f => Number(f.id)));
-  const nodes = internalFiles.map(f => makeFileGraphNode(f, groupId));
-  const nodeIds = new Set(nodes.map(n => n.id));
-  const edges = [];
+  const childDirs = p._childrenByDir.get(Number(dir.id)) || [];
+  const nodes = [];
+  const nodeIds = new Set();
 
+  /* Collapse immediate child subdirectories into clickable module nodes */
+  for (const cd of childDirs) {
+    const id = `dir:${cd.id}`;
+    nodes.push({
+      id,
+      parentId: groupId,
+      rawId: cd.id,
+      entityKind: "DIRECTORY",
+      badge: "MODULE",
+      cssClass: "module",
+      title: `${cd.name}/`,
+      subtitle: `${cd.total_file_count} files · ${cd.function_count} fns`,
+      sourceLabel: cd.path,
+      data: cd
+    });
+    nodeIds.add(id);
+  }
+
+  /* Include only direct files in this directory (subdirectories are collapsed above) */
+  const directFiles = (p.files || []).filter(f => (f.dir_path || ".") === dir.path);
+  for (const f of directFiles) {
+    const n = makeFileGraphNode(f, groupId);
+    nodes.push(n);
+    nodeIds.add(n.id);
+  }
+
+  const mapFileToEndpoint = f => {
+    const fDir = f.dir_path || ".";
+    if (fDir === dir.path) return `file:${f.id}`;
+    if (isPathUnderDir(fDir, dir.path)) {
+      const sub = topModuleAncestor(fDir, dir.path);
+      if (sub && nodeIds.has(`dir:${sub.id}`)) return `dir:${sub.id}`;
+    }
+    return null;
+  };
+
+  const edgeAgg = new Map();
   for (const fe of p.file_edges || []) {
-    const sIn = internalSet.has(Number(fe.source_file_id));
-    const tIn = internalSet.has(Number(fe.target_file_id));
-    if (!sIn && !tIn) continue;
+    const sf = p._fileById.get(Number(fe.source_file_id));
+    const tf = p._fileById.get(Number(fe.target_file_id));
+    if (!sf || !tf) continue;
 
-    for (const fid of [fe.source_file_id, fe.target_file_id]) {
-      const key = `file:${fid}`;
-      if (!nodeIds.has(key)) {
-        const extFile = p._fileById.get(Number(fid));
-        if (extFile) {
-          nodes.push(makeFileGraphNode(extFile, null));
-          nodeIds.add(key);
-        }
+    let sEp = mapFileToEndpoint(sf);
+    let tEp = mapFileToEndpoint(tf);
+    if (!sEp && !tEp) continue;
+
+    if (!sEp) {
+      sEp = `file:${sf.id}`;
+      if (!nodeIds.has(sEp)) {
+        nodes.push(makeFileGraphNode(sf, null));
+        nodeIds.add(sEp);
       }
     }
+    if (!tEp) {
+      tEp = `file:${tf.id}`;
+      if (!nodeIds.has(tEp)) {
+        nodes.push(makeFileGraphNode(tf, null));
+        nodeIds.add(tEp);
+      }
+    }
+    if (sEp === tEp) continue;
 
-    edges.push({
-      id: `fe:${fe.id}`,
-      source_id: `file:${fe.source_file_id}`,
-      target_id: `file:${fe.target_file_id}`,
+    const key = `${sEp}->${tEp}:${fe.kind}`;
+    const cur = edgeAgg.get(key) || {
+      id: `me:${edgeAgg.size + 1}`,
+      source_id: sEp,
+      target_id: tEp,
       kind: fe.kind,
       certainty: "CONFIRMED",
-      weight: fe.weight,
-      label: fe.weight > 1 ? `${fe.kind} (×${fe.weight})` : fe.kind,
+      weight: 0,
       data: fe
-    });
+    };
+    cur.weight += fe.weight || 1;
+    edgeAgg.set(key, cur);
   }
+
+  const edges = [...edgeAgg.values()].map(e => ({
+    ...e,
+    label: e.weight > 1 ? `${e.kind} (×${e.weight})` : e.kind
+  }));
 
   return {
     direction: "RIGHT",
@@ -880,6 +943,11 @@ function populateEdgeFilter(edges) {
 }
 
 function applyEdgeFilter() {
+  if (app.activeRepresentation === "matrix" && app.matrixState) {
+    rebuildMatrixCells();
+    drawMatrixCanvas();
+    return;
+  }
   const val = edgeFilter.value;
   for (const path of viewport.querySelectorAll(".edge")) {
     const show = val === "all" || path.classList.contains(val);
@@ -889,27 +957,593 @@ function applyEdgeFilter() {
     const show = val === "all" || lbl.dataset.cat === val;
     lbl.style.display = show ? "" : "none";
   }
+  applyFocusHighlight();
+}
+
+/* ============================================================================
+ * Transitive Dependency Focus / Dim Highlight (Hover Preview + Click Pin)
+ * ============================================================================ */
+
+function computeTransitiveChain(originId) {
+  const activeFilter = edgeFilter.value;
+  const edgeVisible = e => activeFilter === "all" || edgeCategory(e.kind) === activeFilter;
+
+  const activeNodes = new Set([originId]);
+  const activeEdges = new Set();
+
+  /* Upstream BFS: all transitive ancestors feeding into originId */
+  const upQueue = [originId];
+  const seenUp = new Set([originId]);
+  while (upQueue.length > 0) {
+    const cur = upQueue.shift();
+    for (const e of app.incomingAdj.get(cur) || []) {
+      if (!edgeVisible(e)) continue;
+      activeEdges.add(e.id);
+      const src = String(e.source_id);
+      activeNodes.add(src);
+      if (!seenUp.has(src)) {
+        seenUp.add(src);
+        upQueue.push(src);
+      }
+    }
+  }
+
+  /* Downstream BFS: all transitive descendants reachable from originId */
+  const downQueue = [originId];
+  const seenDown = new Set([originId]);
+  while (downQueue.length > 0) {
+    const cur = downQueue.shift();
+    for (const e of app.outgoingAdj.get(cur) || []) {
+      if (!edgeVisible(e)) continue;
+      activeEdges.add(e.id);
+      const dst = String(e.target_id);
+      activeNodes.add(dst);
+      if (!seenDown.has(dst)) {
+        seenDown.add(dst);
+        downQueue.push(dst);
+      }
+    }
+  }
+
+  /* Keep enclosing compound group containers bright if any child node is active */
+  if (app.renderedGraph) {
+    for (const nid of [...activeNodes]) {
+      const node = app.renderedGraph.nodes.get(nid);
+      if (node?.parentId) activeNodes.add(String(node.parentId));
+    }
+  }
+
+  return { activeNodes, activeEdges };
+}
+
+function applyFocusHighlight() {
+  for (const el of app.nodeElements.values()) {
+    el.classList.remove("focus-active", "focus-origin");
+  }
+  for (const rec of app.edgeElements.values()) {
+    for (const p of rec.paths) p.classList.remove("focus-active");
+    for (const l of rec.labels) l.classList.remove("focus-active");
+  }
+  if (app.renderedGraph?.focusEdgeLayer) {
+    app.renderedGraph.focusEdgeLayer.replaceChildren();
+  }
+
+  const focusId = app.pinnedNodeId ?? app.hoveredNodeId;
+  if (!focusId || !app.renderedGraph?.nodes.has(String(focusId))) {
+    viewport.classList.remove("has-focus");
+    return;
+  }
+
+  const { activeNodes, activeEdges } = computeTransitiveChain(String(focusId));
+  viewport.classList.add("has-focus");
+
+  for (const nid of activeNodes) {
+    app.nodeElements.get(nid)?.classList.add("focus-active");
+  }
+  app.nodeElements.get(String(focusId))?.classList.add("focus-origin");
+
+  if (app.renderedGraph.onDemandEdges && app.renderedGraph.focusEdgeLayer) {
+    /*
+     * Render edges on-demand for huge graphs (zero upfront SVG edge DOM cost).
+     * Prioritize direct 1-hop edges of focusId first, then transitive edges up to cap.
+     */
+    const MAX_ONDEMAND_EDGES = 220;
+    const directIds = new Set();
+    const orderedEdgeIds = [];
+    const activeFilter = edgeFilter.value;
+    const edgeVisible = e => activeFilter === "all" || edgeCategory(e.kind) === activeFilter;
+
+    for (const list of [app.incomingAdj.get(String(focusId)) || [], app.outgoingAdj.get(String(focusId)) || []]) {
+      for (const e of list) {
+        if (!edgeVisible(e) || directIds.has(e.id)) continue;
+        directIds.add(e.id);
+        orderedEdgeIds.push(e.id);
+      }
+    }
+    for (const eid of activeEdges) {
+      if (orderedEdgeIds.length >= MAX_ONDEMAND_EDGES) break;
+      if (!directIds.has(eid)) orderedEdgeIds.push(eid);
+    }
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < orderedEdgeIds.length && i < MAX_ONDEMAND_EDGES; i++) {
+      const edge = app.renderedGraph.edges.get(orderedEdgeIds[i]);
+      if (!edge) continue;
+      const sp = app.nodePositions.get(edge.source_id);
+      const tp = app.nodePositions.get(edge.target_id);
+      if (!sp || !tp) continue;
+      const sx = sp.x + sp.width / 2;
+      const sy = sp.y + sp.height / 2;
+      const tx = tp.x + tp.width / 2;
+      const ty = tp.y + tp.height / 2;
+      const dx = tx - sx;
+      const dy = ty - sy;
+      const mx = (sx + tx) / 2 - dy * 0.08;
+      const my = (sy + ty) / 2 + dx * 0.08;
+      const cat = edgeCategory(edge.kind);
+      const path = svg("path", {
+        d: `M ${sx} ${sy} Q ${mx} ${my} ${tx} ${ty}`,
+        class: `edge ${cat} focus-active`,
+        "marker-end": `url(#arrow-${cat})`
+      });
+      path.addEventListener("click", ev => {
+        ev.stopPropagation();
+        inspectEdge(edge);
+      });
+      frag.appendChild(path);
+    }
+    app.renderedGraph.focusEdgeLayer.appendChild(frag);
+    return;
+  }
+
+  for (const eid of activeEdges) {
+    const rec = app.edgeElements.get(eid);
+    if (!rec) continue;
+    for (const p of rec.paths) p.classList.add("focus-active");
+    for (const l of rec.labels) l.classList.add("focus-active");
+  }
+}
+
+function clearPinnedFocus() {
+  app.pinnedNodeId = null;
+  app.view.selectedNodeId = null;
+  for (const el of app.nodeElements.values()) el.classList.remove("selected");
+  applyFocusHighlight();
+}
+
+const LARGE_GRAPH_NODE_LIMIT = 120;
+const LARGE_GRAPH_EDGE_LIMIT = 350;
+const DENSE_EDGE_THRESHOLD = 80;
+const MATRIX_AUTO_NODE_LIMIT = 150;
+const MATRIX_AUTO_EDGE_LIMIT = 400;
+const MATRIX_AUTO_RATIO_LIMIT = 4.0;
+
+const EDGE_CATEGORY_COLORS = {
+  call: "#15803d",
+  include: "#ea580c",
+  decl: "#c026d3",
+  data: "#0066ff",
+  control: "#dc2626",
+  flow: "#334155",
+  memory: "#9333ea",
+  unresolved: "#ca8a04",
+  type: "#0d9488"
+};
+
+function chooseRepresentation(nodes, validEdges) {
+  const pref = viewMode ? viewMode.value : "auto";
+  if (pref === "node-link" || pref === "focus-grid" || pref === "matrix") {
+    return pref;
+  }
+  const n = nodes.length;
+  const e = validEdges.length;
+  const isFlowGraph = app.view.level === "FUNCTION" || app.view.level === "LEGACY";
+  if (isFlowGraph) {
+    return (n > LARGE_GRAPH_NODE_LIMIT || e > LARGE_GRAPH_EDGE_LIMIT) ? "focus-grid" : "node-link";
+  }
+  /* High-density structural graphs -> Interactive Dependency Structure Matrix (DSM) */
+  if (e > MATRIX_AUTO_EDGE_LIMIT || n > MATRIX_AUTO_NODE_LIMIT || (n >= 12 && (e / n) > MATRIX_AUTO_RATIO_LIMIT)) {
+    return "matrix";
+  }
+  if (n > LARGE_GRAPH_NODE_LIMIT || e > LARGE_GRAPH_EDGE_LIMIT) {
+    return "focus-grid";
+  }
+  return "node-link";
+}
+
+function rebuildMatrixCells() {
+  const ms = app.matrixState;
+  if (!ms) return;
+  const activeFilter = edgeFilter.value;
+  const edgeVisible = e => activeFilter === "all" || edgeCategory(e.kind) === activeFilter;
+
+  const cellMap = new Map();
+  let visibleCount = 0;
+  for (const edge of ms.validEdges) {
+    if (!edgeVisible(edge)) continue;
+    const r = ms.indexById.get(String(edge.source_id));
+    const c = ms.indexById.get(String(edge.target_id));
+    if (r == null || c == null) continue;
+    visibleCount++;
+    const key = r * ms.nodes.length + c;
+    let rec = cellMap.get(key);
+    if (!rec) {
+      rec = { row: r, col: c, edges: [], primaryCat: edgeCategory(edge.kind), totalWeight: 0, cycle: false };
+      cellMap.set(key, rec);
+    }
+    rec.edges.push(edge);
+    rec.totalWeight += edge.weight || 1;
+  }
+  /* Flag mutual (r->c and c->r) cycles */
+  for (const rec of cellMap.values()) {
+    if (rec.row !== rec.col) {
+      const revKey = rec.col * ms.nodes.length + rec.row;
+      if (cellMap.has(revKey)) rec.cycle = true;
+    }
+  }
+  ms.cellMap = cellMap;
+  ms.visibleEdgeCount = visibleCount;
+}
+
+function fitMatrixView() {
+  const ms = app.matrixState;
+  if (!ms || !matrixCanvas) return;
+  const pane = matrixCanvas.parentElement || matrixCanvas;
+  const rect = pane.getBoundingClientRect();
+  const availW = Math.max(rect.width - ms.labelW - 24, 120);
+  const availH = Math.max(rect.height - ms.labelH - 24, 120);
+  const n = Math.max(ms.nodes.length, 1);
+  const fitCell = Math.floor(Math.min(availW / n, availH / n));
+  ms.cellSize = Math.max(8, Math.min(28, fitCell));
+  ms.ox = 0;
+  ms.oy = 0;
+  drawMatrixCanvas();
+}
+
+function drawMatrixCanvas() {
+  const ms = app.matrixState;
+  if (!ms || !matrixCanvas) return;
+  const pane = matrixCanvas.parentElement || matrixCanvas;
+  const rect = pane.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.floor(rect.width));
+  const h = Math.max(1, Math.floor(rect.height));
+  if (w < 10 || h < 10) return;
+  if (matrixCanvas.width !== Math.floor(w * dpr) || matrixCanvas.height !== Math.floor(h * dpr)) {
+    matrixCanvas.width = Math.floor(w * dpr);
+    matrixCanvas.height = Math.floor(h * dpr);
+  }
+  const ctx = matrixCanvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const N = ms.nodes.length;
+  const cs = ms.cellSize;
+  const lw = ms.labelW;
+  const lh = ms.labelH;
+  const gridLeft = lw + ms.ox;
+  const gridTop = lh + ms.oy;
+
+  const colStart = Math.max(0, Math.floor((lw - gridLeft) / cs));
+  const colEnd = Math.min(N - 1, Math.ceil((w - gridLeft) / cs));
+  const rowStart = Math.max(0, Math.floor((lh - gridTop) / cs));
+  const rowEnd = Math.min(N - 1, Math.ceil((h - gridTop) / cs));
+
+  /* 1. Matrix grid background, striping, diagonal, and hover crosshairs */
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(lw, lh, w - lw, h - lh);
+  ctx.clip();
+
+  for (let r = rowStart; r <= rowEnd; r++) {
+    const y = gridTop + r * cs;
+    if (r % 2 === 1) {
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(lw, y, w - lw, cs);
+    }
+    if (r === ms.hoverRow || r === ms.selectedIdx) {
+      ctx.fillStyle = r === ms.selectedIdx ? "rgba(37, 99, 235, 0.10)" : "rgba(37, 99, 235, 0.06)";
+      ctx.fillRect(lw, y, w - lw, cs);
+    }
+  }
+  for (let c = colStart; c <= colEnd; c++) {
+    const x = gridLeft + c * cs;
+    if (c === ms.hoverCol || c === ms.selectedIdx) {
+      ctx.fillStyle = c === ms.selectedIdx ? "rgba(37, 99, 235, 0.10)" : "rgba(37, 99, 235, 0.06)";
+      ctx.fillRect(x, lh, cs, h - lh);
+    }
+  }
+
+  /* Diagonal cells */
+  ctx.fillStyle = "#e2e8f0";
+  const diagStart = Math.max(rowStart, colStart);
+  const diagEnd = Math.min(rowEnd, colEnd);
+  for (let d = diagStart; d <= diagEnd; d++) {
+    ctx.fillRect(gridLeft + d * cs, gridTop + d * cs, cs, cs);
+  }
+
+  /* Subtle grid lines when cellSize >= 10 */
+  if (cs >= 10) {
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    for (let r = rowStart; r <= rowEnd + 1; r++) {
+      const y = Math.round(gridTop + r * cs) + 0.5;
+      ctx.moveTo(lw, y);
+      ctx.lineTo(Math.min(w, gridLeft + N * cs), y);
+    }
+    for (let c = colStart; c <= colEnd + 1; c++) {
+      const x = Math.round(gridLeft + c * cs) + 0.5;
+      ctx.moveTo(x, lh);
+      ctx.lineTo(x, Math.min(h, gridTop + N * cs));
+    }
+    ctx.stroke();
+  }
+
+  /* Dependency cells (only visible slice -> O(visible cells)) */
+  const pad = cs >= 12 ? 2 : 1;
+  for (let r = rowStart; r <= rowEnd; r++) {
+    for (let c = colStart; c <= colEnd; c++) {
+      const rec = ms.cellMap.get(r * N + c);
+      if (!rec) continue;
+      const x = gridLeft + c * cs + pad;
+      const y = gridTop + r * cs + pad;
+      const s = Math.max(2, cs - pad * 2);
+      ctx.fillStyle = EDGE_CATEGORY_COLORS[rec.primaryCat] || "#334155";
+      ctx.fillRect(x, y, s, s);
+      if (rec.cycle && cs >= 10) {
+        ctx.strokeStyle = "#991b1b";
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(x + 0.5, y + 0.5, s - 1, s - 1);
+      }
+    }
+  }
+  ctx.restore();
+
+  /* 2. Row labels (left gutter) */
+  ctx.save();
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, lh, lw, h - lh);
+  ctx.beginPath();
+  ctx.rect(0, lh, lw, h - lh);
+  ctx.clip();
+  const fontSize = Math.max(8, Math.min(11, cs - 2));
+  ctx.font = `500 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "right";
+  const showAllLabels = cs >= 11;
+  for (let r = rowStart; r <= rowEnd; r++) {
+    const isHi = r === ms.hoverRow || r === ms.selectedIdx;
+    if (!showAllLabels && !isHi && r % 2 !== 0) continue;
+    const y = gridTop + r * cs + cs / 2;
+    if (isHi) {
+      ctx.fillStyle = "#eff6ff";
+      ctx.fillRect(0, gridTop + r * cs, lw, cs);
+    }
+    ctx.fillStyle = isHi ? "#1d4ed8" : "#334155";
+    const lbl = labelMode.value === "source" && ms.nodes[r].sourceLabel ? ms.nodes[r].sourceLabel : ms.nodes[r].title;
+    const shortLbl = lbl.length > 22 ? `…${lbl.slice(-21)}` : lbl;
+    ctx.fillText(shortLbl, lw - 8, y);
+  }
+  ctx.restore();
+
+  /* 3. Column labels (top gutter, rotated -45deg) */
+  ctx.save();
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(lw, 0, w - lw, lh);
+  ctx.beginPath();
+  ctx.rect(lw, 0, w - lw, lh);
+  ctx.clip();
+  ctx.font = `500 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  for (let c = colStart; c <= colEnd; c++) {
+    const isHi = c === ms.hoverCol || c === ms.selectedIdx;
+    if (!showAllLabels && !isHi && c % 2 !== 0) continue;
+    const x = gridLeft + c * cs + cs / 2;
+    if (isHi) {
+      ctx.fillStyle = "#eff6ff";
+      ctx.fillRect(gridLeft + c * cs, 0, cs, lh);
+    }
+    ctx.save();
+    ctx.translate(x, lh - 8);
+    ctx.rotate(-Math.PI / 4);
+    ctx.fillStyle = isHi ? "#1d4ed8" : "#334155";
+    const lbl = labelMode.value === "source" && ms.nodes[c].sourceLabel ? ms.nodes[c].sourceLabel : ms.nodes[c].title;
+    const shortLbl = lbl.length > 20 ? `…${lbl.slice(-19)}` : lbl;
+    ctx.fillText(shortLbl, 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+
+  /* 4. Top-left corner header + divider borders */
+  ctx.fillStyle = "#f8fafc";
+  ctx.fillRect(0, 0, lw, lh);
+  ctx.strokeStyle = "#cbd5e1";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(lw + 0.5, 0);
+  ctx.lineTo(lw + 0.5, h);
+  ctx.moveTo(0, lh + 0.5);
+  ctx.lineTo(w, lh + 0.5);
+  ctx.stroke();
+
+  ctx.fillStyle = "#475569";
+  ctx.font = "600 10px Inter, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText("Dependency Matrix (DSM)", 10, 12);
+  ctx.fillStyle = "#64748b";
+  ctx.font = "500 9.5px Inter, sans-serif";
+  ctx.fillText("Rows: Source  →  Cols: Target", 10, 30);
+  ctx.fillText("Scroll: zoom · Drag: pan", 10, 46);
+  ctx.fillText("Click label/cell: inspect", 10, 62);
+  ctx.fillText("Dbl-click label: drill down", 10, 78);
+  ctx.fillStyle = "#991b1b";
+  ctx.fillText("Red border = mutual cycle", 10, 98);
+}
+
+function renderMatrixView(groups, nodes, validEdges, wasAuto) {
+  canvas.hidden = true;
+  matrixCanvas.hidden = false;
+  matrixTooltip.hidden = true;
+
+  /* Order nodes by (group, total degree descending, title) so hubs & modules cluster cleanly */
+  const deg = new Map();
+  for (const e of validEdges) {
+    deg.set(String(e.source_id), (deg.get(String(e.source_id)) || 0) + 1);
+    deg.set(String(e.target_id), (deg.get(String(e.target_id)) || 0) + 1);
+  }
+  const orderedNodes = [...nodes].sort((a, b) => {
+    const ga = a.parentId || "\uffff";
+    const gb = b.parentId || "\uffff";
+    if (ga !== gb) return ga.localeCompare(gb);
+    const da = deg.get(String(a.id)) || 0;
+    const db = deg.get(String(b.id)) || 0;
+    if (db !== da) return db - da;
+    return (a.title || "").localeCompare(b.title || "");
+  });
+  const indexById = new Map(orderedNodes.map((n, idx) => [String(n.id), idx]));
+
+  const nodeById = new Map([
+    ...groups.map(g => [g.id, g]),
+    ...nodes.map(n => [n.id, n])
+  ]);
+  const edgeById = new Map(validEdges.map(e => [e.id, e]));
+  for (const e of validEdges) {
+    const src = String(e.source_id);
+    const dst = String(e.target_id);
+    if (!app.outgoingAdj.has(src)) app.outgoingAdj.set(src, []);
+    app.outgoingAdj.get(src).push(e);
+    if (!app.incomingAdj.has(dst)) app.incomingAdj.set(dst, []);
+    app.incomingAdj.get(dst).push(e);
+  }
+  app.renderedGraph = { nodes: nodeById, edges: edgeById, rawNodes: nodes, rawEdges: validEdges, groups };
+
+  app.matrixState = {
+    nodes: orderedNodes,
+    indexById,
+    validEdges,
+    cellMap: new Map(),
+    visibleEdgeCount: validEdges.length,
+    labelW: 168,
+    labelH: 132,
+    cellSize: 16,
+    ox: 0,
+    oy: 0,
+    hoverRow: -1,
+    hoverCol: -1,
+    selectedIdx: -1,
+    panStart: null,
+    didDrag: false
+  };
+  rebuildMatrixCells();
+  fitMatrixView();
+  requestAnimationFrame(() => {
+    if (app.activeRepresentation === "matrix" && app.matrixState) {
+      fitMatrixView();
+    }
+  });
+
+  const density = nodes.length ? (validEdges.length / nodes.length).toFixed(1) : "0.0";
+  const reason = wasAuto ? "auto: high density" : "manual";
+  setStatus(`${nodes.length} nodes · ${validEdges.length} edges (E/V=${density}) · Matrix DSM (${reason})`);
+}
+
+/*
+ * Fast O(V + E) deterministic clustered grid layout used when a graph exceeds
+ * ELK.js's interactive budget (preventing browser freezes / OOM on large modules
+ * like curl/lib/).
+ */
+function computeFastGridLayout(groups, nodes) {
+  const NODE_W = 235;
+  const NODE_H = 70;
+  const GAP_X = 32;
+  const GAP_Y = 26;
+  const PAD_TOP = 48;
+  const PAD_SIDE = 20;
+  const PAD_BOTTOM = 20;
+
+  const grouped = new Map(groups.map(g => [g.id, []]));
+  const ungrouped = [];
+  for (const n of nodes) {
+    if (n.parentId && grouped.has(n.parentId)) grouped.get(n.parentId).push(n);
+    else ungrouped.push(n);
+  }
+
+  let cursorX = 24;
+  let maxX = 24;
+  let maxY = 24;
+
+  for (const g of groups) {
+    const members = grouped.get(g.id) || [];
+    const cols = Math.max(1, Math.ceil(Math.sqrt(members.length || 1)));
+    const rows = Math.max(1, Math.ceil(members.length / cols));
+    const gw = PAD_SIDE * 2 + cols * NODE_W + Math.max(0, cols - 1) * GAP_X;
+    const gh = PAD_TOP + PAD_BOTTOM + rows * NODE_H + Math.max(0, rows - 1) * GAP_Y;
+    const gx = cursorX;
+    const gy = 24;
+    app.nodePositions.set(g.id, { x: gx, y: gy, width: gw, height: gh });
+
+    members.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const nx = gx + PAD_SIDE + col * (NODE_W + GAP_X);
+      const ny = gy + PAD_TOP + row * (NODE_H + GAP_Y);
+      app.nodePositions.set(n.id, { x: nx, y: ny, width: NODE_W, height: NODE_H });
+    });
+
+    cursorX = gx + gw + 64;
+    maxX = Math.max(maxX, gx + gw + 24);
+    maxY = Math.max(maxY, gy + gh + 24);
+  }
+
+  if (ungrouped.length > 0) {
+    const cols = Math.max(1, Math.ceil(Math.sqrt(ungrouped.length)));
+    const baseX = cursorX;
+    const baseY = 24;
+    ungrouped.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const nx = baseX + col * (NODE_W + GAP_X);
+      const ny = baseY + row * (NODE_H + GAP_Y);
+      app.nodePositions.set(n.id, { x: nx, y: ny, width: NODE_W, height: NODE_H });
+      maxX = Math.max(maxX, nx + NODE_W + 24);
+      maxY = Math.max(maxY, ny + NODE_H + 24);
+    });
+  }
+
+  return { width: maxX, height: maxY };
 }
 
 async function renderGraphModel(model, preserveTransform = null) {
-  if (typeof ELK === "undefined") {
-    throw new Error("ELK.js did not load; check network access to cdn.jsdelivr.net.");
-  }
+  app.lastModel = model;
+  app.matrixState = null;
+  matrixTooltip.hidden = true;
 
   viewport.replaceChildren();
+  viewport.classList.remove("has-focus", "dense-graph");
   app.nodeElements.clear();
+  app.edgeElements.clear();
+  app.outgoingAdj.clear();
+  app.incomingAdj.clear();
   app.nodePositions.clear();
+  app.pinnedNodeId = null;
+  app.hoveredNodeId = null;
 
   const groups = model.groups || [];
   const nodes = model.nodes || [];
   const edges = model.edges || [];
 
   populateEdgeFilter(edges);
+  if (viewMode) viewMode.disabled = nodes.length === 0;
   labelMode.disabled = nodes.length === 0;
   document.getElementById("fit-button").disabled = nodes.length === 0;
   document.getElementById("reset-button").disabled = nodes.length === 0;
 
   if (nodes.length === 0 && groups.length === 0) {
+    canvas.hidden = false;
+    matrixCanvas.hidden = true;
     emptyEl.hidden = false;
     emptyEl.textContent = model.emptyMessage || "No nodes in this view.";
     setStatus("0 nodes · 0 edges");
@@ -917,6 +1551,25 @@ async function renderGraphModel(model, preserveTransform = null) {
     return;
   }
   emptyEl.hidden = true;
+
+  const groupIds = new Set(groups.map(g => g.id));
+  const allValidIds = new Set([...groupIds, ...nodes.map(n => n.id)]);
+  const validEdges = edges.filter(e => allValidIds.has(e.source_id) && allValidIds.has(e.target_id));
+
+  const chosenRep = chooseRepresentation(nodes, validEdges);
+  app.activeRepresentation = chosenRep;
+
+  if (chosenRep === "matrix") {
+    renderMatrixView(groups, nodes, validEdges, !viewMode || viewMode.value === "auto");
+    return;
+  }
+
+  canvas.hidden = false;
+  matrixCanvas.hidden = true;
+
+  if (chosenRep === "node-link" && typeof ELK === "undefined") {
+    throw new Error("ELK.js did not load; check network access to cdn.jsdelivr.net.");
+  }
 
   const groupMap = new Map();
   for (const g of groups) {
@@ -952,61 +1605,81 @@ async function renderGraphModel(model, preserveTransform = null) {
     }
   }
 
-  const allValidIds = new Set([...groupMap.keys(), ...nodes.map(n => n.id)]);
-  const validEdges = edges.filter(e => allValidIds.has(e.source_id) && allValidIds.has(e.target_id));
-  const rootElkEdges = [];
-  for (const e of validEdges) {
-    const elkEdge = {
-      id: e.id,
-      sources: [e.source_id],
-      targets: [e.target_id]
+  const useFastGrid = (chosenRep === "focus-grid");
+  const isDense = validEdges.length > DENSE_EDGE_THRESHOLD;
+  if (isDense) {
+    viewport.classList.add("dense-graph");
+  }
+
+  let layout = null;
+  let bounds = { width: 1, height: 1 };
+
+  if (useFastGrid) {
+    bounds = computeFastGridLayout(groups, nodes);
+  } else {
+    const rootElkEdges = [];
+    for (const e of validEdges) {
+      const elkEdge = {
+        id: e.id,
+        sources: [e.source_id],
+        targets: [e.target_id]
+      };
+      const srcParent = parentByNodeId.get(e.source_id) || null;
+      const dstParent = parentByNodeId.get(e.target_id) || null;
+      if (srcParent && srcParent === dstParent && groupMap.has(srcParent)) {
+        groupMap.get(srcParent).edges.push(elkEdge);
+      } else {
+        rootElkEdges.push(elkEdge);
+      }
+    }
+
+    const elkGraph = {
+      id: "imus_root",
+      layoutOptions: {
+        "elk.algorithm": "layered",
+        "elk.direction": model.direction || "RIGHT",
+        "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+        "elk.edgeRouting": "ORTHOGONAL",
+        "elk.spacing.nodeNode": "28",
+        "elk.spacing.edgeNode": "20",
+        "elk.spacing.edgeEdge": "14",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "56",
+        "elk.layered.spacing.edgeNodeBetweenLayers": "22",
+        "elk.layered.spacing.edgeEdgeBetweenLayers": "14",
+        "elk.layered.cycleBreaking.strategy": "GREEDY"
+      },
+      children: topChildren,
+      edges: rootElkEdges
     };
-    const srcParent = parentByNodeId.get(e.source_id) || null;
-    const dstParent = parentByNodeId.get(e.target_id) || null;
-    if (srcParent && srcParent === dstParent && groupMap.has(srcParent)) {
-      groupMap.get(srcParent).edges.push(elkEdge);
-    } else {
-      rootElkEdges.push(elkEdge);
+
+    layout = await new ELK().layout(elkGraph);
+    bounds = { width: layout.width || 1, height: layout.height || 1 };
+
+    /* Index absolute positions recursively */
+    function indexPositions(container, ox = 0, oy = 0) {
+      for (const child of container.children || []) {
+        const x = ox + (child.x || 0);
+        const y = oy + (child.y || 0);
+        app.nodePositions.set(child.id, { x, y, width: child.width || 235, height: child.height || 70 });
+        indexPositions(child, x, y);
+      }
     }
+    indexPositions(layout);
   }
-
-  const elkGraph = {
-    id: "imus_root",
-    layoutOptions: {
-      "elk.algorithm": "layered",
-      "elk.direction": model.direction || "RIGHT",
-      "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-      "elk.edgeRouting": "ORTHOGONAL",
-      "elk.spacing.nodeNode": "28",
-      "elk.spacing.edgeNode": "20",
-      "elk.spacing.edgeEdge": "14",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "56",
-      "elk.layered.spacing.edgeNodeBetweenLayers": "22",
-      "elk.layered.spacing.edgeEdgeBetweenLayers": "14",
-      "elk.layered.cycleBreaking.strategy": "GREEDY"
-    },
-    children: topChildren,
-    edges: rootElkEdges
-  };
-
-  const layout = await new ELK().layout(elkGraph);
-
-  /* Index absolute positions recursively */
-  function indexPositions(container, ox = 0, oy = 0) {
-    for (const child of container.children || []) {
-      const x = ox + (child.x || 0);
-      const y = oy + (child.y || 0);
-      app.nodePositions.set(child.id, { x, y, width: child.width || 235, height: child.height || 70 });
-      indexPositions(child, x, y);
-    }
-  }
-  indexPositions(layout);
 
   const nodeById = new Map([
     ...groups.map(g => [g.id, g]),
     ...nodes.map(n => [n.id, n])
   ]);
   const edgeById = new Map(validEdges.map(e => [e.id, e]));
+  for (const e of validEdges) {
+    const src = String(e.source_id);
+    const dst = String(e.target_id);
+    if (!app.outgoingAdj.has(src)) app.outgoingAdj.set(src, []);
+    app.outgoingAdj.get(src).push(e);
+    if (!app.incomingAdj.has(dst)) app.incomingAdj.set(dst, []);
+    app.incomingAdj.get(dst).push(e);
+  }
   app.renderedGraph = { nodes: nodeById, edges: edgeById, rawNodes: nodes, rawEdges: validEdges, groups };
 
   /* 1. Draw compound group containers first */
@@ -1024,9 +1697,23 @@ async function renderGraphModel(model, preserveTransform = null) {
     const sub = svg("text", { x: 14, y: 34, class: "group-sub" });
     sub.textContent = g.subtitle || "";
     gEl.appendChild(sub);
+    gEl.addEventListener("mouseenter", () => {
+      app.hoveredNodeId = String(g.id);
+      if (!app.pinnedNodeId) applyFocusHighlight();
+    });
+    gEl.addEventListener("mouseleave", () => {
+      if (app.hoveredNodeId === String(g.id)) {
+        app.hoveredNodeId = null;
+        if (!app.pinnedNodeId) applyFocusHighlight();
+      }
+    });
     gEl.addEventListener("click", ev => {
       ev.stopPropagation();
-      inspectGraphItem(g);
+      if (app.pinnedNodeId === String(g.id)) {
+        clearPinnedFocus();
+      } else {
+        inspectGraphItem(g);
+      }
     });
     viewport.appendChild(gEl);
     app.nodeElements.set(g.id, gEl);
@@ -1063,9 +1750,23 @@ async function renderGraphModel(model, preserveTransform = null) {
     tip.textContent = `${n.title}\n${n.badge || ""}\n${n.subtitle || ""}`;
     gEl.appendChild(tip);
 
+    gEl.addEventListener("mouseenter", () => {
+      app.hoveredNodeId = String(n.id);
+      if (!app.pinnedNodeId) applyFocusHighlight();
+    });
+    gEl.addEventListener("mouseleave", () => {
+      if (app.hoveredNodeId === String(n.id)) {
+        app.hoveredNodeId = null;
+        if (!app.pinnedNodeId) applyFocusHighlight();
+      }
+    });
     gEl.addEventListener("click", ev => {
       ev.stopPropagation();
-      inspectGraphItem(n);
+      if (app.pinnedNodeId === String(n.id)) {
+        clearPinnedFocus();
+      } else {
+        inspectGraphItem(n);
+      }
     });
     gEl.addEventListener("dblclick", ev => {
       ev.stopPropagation();
@@ -1075,63 +1776,80 @@ async function renderGraphModel(model, preserveTransform = null) {
     app.nodeElements.set(n.id, gEl);
   }
 
-  /* 3. Draw routed edges using each edge's exact ELK coordinate container origin */
-  function drawContainerEdges(container, ox = 0, oy = 0) {
-    const cx = ox + (container.x || 0);
-    const cy = oy + (container.y || 0);
-    for (const le of container.edges || []) {
-      const edge = edgeById.get(le.id);
-      if (!edge) continue;
-      let ex = cx;
-      let ey = cy;
-      if (le.container) {
-        if (le.container === "imus_root") {
-          ex = 0;
-          ey = 0;
-        } else if (app.nodePositions.has(le.container)) {
-          const cpos = app.nodePositions.get(le.container);
-          ex = cpos.x;
-          ey = cpos.y;
+  /* 3. Draw edges (on-demand layer for huge grid graphs, or exact ELK orthogonal routes) */
+  if (useFastGrid) {
+    const focusEdgeLayer = svg("g", { class: "focus-edge-layer" });
+    viewport.appendChild(focusEdgeLayer);
+    app.renderedGraph.onDemandEdges = true;
+    app.renderedGraph.focusEdgeLayer = focusEdgeLayer;
+  } else {
+    function drawContainerEdges(container, ox = 0, oy = 0) {
+      const cx = ox + (container.x || 0);
+      const cy = oy + (container.y || 0);
+      for (const le of container.edges || []) {
+        const edge = edgeById.get(le.id);
+        if (!edge) continue;
+        let ex = cx;
+        let ey = cy;
+        if (le.container) {
+          if (le.container === "imus_root") {
+            ex = 0;
+            ey = 0;
+          } else if (app.nodePositions.has(le.container)) {
+            const cpos = app.nodePositions.get(le.container);
+            ex = cpos.x;
+            ey = cpos.y;
+          }
         }
-      }
-      const cat = edgeCategory(edge.kind);
-      for (const sec of le.sections || []) {
-        const pts = [sec.startPoint, ...(sectionBends(sec)), sec.endPoint];
-        const d = pts.map((p, idx) => `${idx ? "L" : "M"} ${ex + p.x} ${ey + p.y}`).join(" ");
-        const path = svg("path", {
-          d,
-          class: `edge ${cat}`,
-          "marker-end": `url(#arrow-${cat})`
-        });
-        path.addEventListener("click", ev => {
-          ev.stopPropagation();
-          inspectEdge(edge);
-        });
-        viewport.appendChild(path);
-
-        if (edge.label) {
-          const mid = pts[Math.floor(pts.length / 2)];
-          const lbl = svg("text", {
-            x: ex + mid.x + 4,
-            y: ey + mid.y - 4,
-            class: "edge-label",
-            "data-cat": cat
+        const cat = edgeCategory(edge.kind);
+        let edgeRec = app.edgeElements.get(edge.id);
+        if (!edgeRec) {
+          edgeRec = { paths: [], labels: [] };
+          app.edgeElements.set(edge.id, edgeRec);
+        }
+        for (const sec of le.sections || []) {
+          const pts = [sec.startPoint, ...(sectionBends(sec)), sec.endPoint];
+          const d = pts.map((p, idx) => `${idx ? "L" : "M"} ${ex + p.x} ${ey + p.y}`).join(" ");
+          const path = svg("path", {
+            d,
+            class: `edge ${cat}`,
+            "marker-end": `url(#arrow-${cat})`
           });
-          lbl.textContent = edge.label;
-          viewport.appendChild(lbl);
+          path.addEventListener("click", ev => {
+            ev.stopPropagation();
+            inspectEdge(edge);
+          });
+          viewport.appendChild(path);
+          edgeRec.paths.push(path);
+
+          if (edge.label) {
+            const mid = pts[Math.floor(pts.length / 2)];
+            const lbl = svg("text", {
+              x: ex + mid.x + 4,
+              y: ey + mid.y - 4,
+              class: "edge-label",
+              "data-cat": cat
+            });
+            lbl.textContent = edge.label;
+            viewport.appendChild(lbl);
+            edgeRec.labels.push(lbl);
+          }
         }
       }
+      for (const ch of container.children || []) drawContainerEdges(ch, cx, cy);
     }
-    for (const ch of container.children || []) drawContainerEdges(ch, cx, cy);
+    drawContainerEdges(layout);
   }
-  drawContainerEdges(layout);
 
-  setStatus(`${nodes.length} nodes${groups.length ? ` · ${groups.length} groups` : ""} · ${validEdges.length} edges`);
+  const modeNote = useFastGrid
+    ? " · large-graph mode (hover/click any node to draw its edges)"
+    : (isDense ? " · hover/click a node to highlight dependencies" : "");
+  setStatus(`${nodes.length} nodes${groups.length ? ` · ${groups.length} groups` : ""} · ${validEdges.length} edges${modeNote}`);
   if (preserveTransform) {
     app.transform = { ...preserveTransform };
     setTransform();
   } else {
-    fitGraph(layout.width || 1, layout.height || 1);
+    fitGraph(bounds.width || 1, bounds.height || 1);
   }
 }
 
@@ -1261,8 +1979,10 @@ function inspectEdge(edge) {
 
 function inspectGraphItem(item, focus = false) {
   app.view.selectedNodeId = item.id;
+  app.pinnedNodeId = String(item.id);
   for (const el of app.nodeElements.values()) el.classList.remove("selected");
   app.nodeElements.get(String(item.id))?.classList.add("selected");
+  applyFocusHighlight();
   if (focus) centerOnNode(item.id);
 
   inspector.replaceChildren();
@@ -1915,6 +2635,8 @@ window.addEventListener("keydown", ev => {
     ev.preventDefault();
     const prev = app.history.pop();
     if (prev) navigateTo(prev.view, false, prev);
+  } else if (ev.key === "Escape" && app.pinnedNodeId != null) {
+    clearPinnedFocus();
   }
 });
 
@@ -1947,15 +2669,170 @@ tabSymbols.addEventListener("click", () => {
 navSearch.addEventListener("input", renderNavigator);
 allSymbolsToggle.addEventListener("change", renderNavigator);
 
+if (viewMode) {
+  viewMode.addEventListener("change", () => {
+    if (app.lastModel) {
+      const savedEdge = edgeFilter.value;
+      renderGraphModel(app.lastModel).then(() => {
+        if (savedEdge && savedEdge !== "all") {
+          edgeFilter.value = savedEdge;
+          applyEdgeFilter();
+        }
+      }).catch(err => setStatus(err.message, true));
+    }
+  });
+}
+
 document.getElementById("fit-button").addEventListener("click", () => {
+  if (app.activeRepresentation === "matrix") {
+    fitMatrixView();
+    return;
+  }
   const b = viewport.getBBox();
   fitGraph(b.width || 1, b.height || 1);
 });
 
 document.getElementById("reset-button").addEventListener("click", () => {
+  if (app.activeRepresentation === "matrix" && app.matrixState) {
+    app.matrixState.ox = 0;
+    app.matrixState.oy = 0;
+    app.matrixState.cellSize = 16;
+    drawMatrixCanvas();
+    return;
+  }
   app.transform = { x: 0, y: 0, scale: 1 };
   setTransform();
 });
+
+/* Dependency Structure Matrix (DSM) Canvas Interactions */
+function matrixHitTest(ev) {
+  const ms = app.matrixState;
+  if (!ms || !matrixCanvas) return null;
+  const rect = matrixCanvas.getBoundingClientRect();
+  const x = ev.clientX - rect.left;
+  const y = ev.clientY - rect.top;
+  const row = Math.floor((y - ms.labelH - ms.oy) / ms.cellSize);
+  const col = Math.floor((x - ms.labelW - ms.ox) / ms.cellSize);
+  const inGrid = x >= ms.labelW && y >= ms.labelH && row >= 0 && row < ms.nodes.length && col >= 0 && col < ms.nodes.length;
+  const inRowLabel = x < ms.labelW && y >= ms.labelH && row >= 0 && row < ms.nodes.length;
+  const inColLabel = y < ms.labelH && x >= ms.labelW && col >= 0 && col < ms.nodes.length;
+  return { x, y, row, col, inGrid, inRowLabel, inColLabel };
+}
+
+if (matrixCanvas) {
+  matrixCanvas.addEventListener("wheel", ev => {
+    const ms = app.matrixState;
+    if (!ms) return;
+    ev.preventDefault();
+    const step = ev.deltaY < 0 ? 2 : -2;
+    ms.cellSize = Math.max(6, Math.min(36, ms.cellSize + step));
+    drawMatrixCanvas();
+  }, { passive: false });
+
+  matrixCanvas.addEventListener("pointerdown", ev => {
+    const ms = app.matrixState;
+    if (!ms) return;
+    ms.didDrag = false;
+    ms.panStart = { x: ev.clientX, y: ev.clientY, ox: ms.ox, oy: ms.oy };
+    matrixCanvas.classList.add("dragging");
+    matrixCanvas.setPointerCapture(ev.pointerId);
+  });
+
+  matrixCanvas.addEventListener("pointermove", ev => {
+    const ms = app.matrixState;
+    if (!ms) return;
+    if (ms.panStart) {
+      const dx = ev.clientX - ms.panStart.x;
+      const dy = ev.clientY - ms.panStart.y;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) ms.didDrag = true;
+      ms.ox = ms.panStart.ox + dx;
+      ms.oy = ms.panStart.oy + dy;
+      matrixTooltip.hidden = true;
+      drawMatrixCanvas();
+      return;
+    }
+    const hit = matrixHitTest(ev);
+    if (!hit) return;
+    const prevR = ms.hoverRow;
+    const prevC = ms.hoverCol;
+    ms.hoverRow = (hit.inGrid || hit.inRowLabel) ? hit.row : -1;
+    ms.hoverCol = (hit.inGrid || hit.inColLabel) ? hit.col : -1;
+    if (ms.hoverRow !== prevR || ms.hoverCol !== prevC) {
+      drawMatrixCanvas();
+    }
+    if (hit.inGrid) {
+      const rec = ms.cellMap.get(hit.row * ms.nodes.length + hit.col);
+      if (rec) {
+        const src = ms.nodes[hit.row];
+        const dst = ms.nodes[hit.col];
+        const kinds = [...new Set(rec.edges.map(e => e.kind))].join(", ");
+        matrixTooltip.textContent = `${src.title} → ${dst.title}\n${kinds} (×${rec.totalWeight})${rec.cycle ? " · MUTUAL CYCLE" : ""}`;
+        matrixTooltip.style.left = `${Math.min(hit.x + 14, matrixCanvas.clientWidth - 260)}px`;
+        matrixTooltip.style.top = `${Math.max(8, hit.y - 44)}px`;
+        matrixTooltip.hidden = false;
+      } else {
+        matrixTooltip.hidden = true;
+      }
+    } else if (hit.inRowLabel || hit.inColLabel) {
+      const n = ms.nodes[hit.inRowLabel ? hit.row : hit.col];
+      const outN = (app.outgoingAdj.get(String(n.id)) || []).length;
+      const inN = (app.incomingAdj.get(String(n.id)) || []).length;
+      matrixTooltip.textContent = `${n.title}\n${n.subtitle || n.badge || ""}\nout: ${outN} · in: ${inN} (dbl-click to drill down)`;
+      matrixTooltip.style.left = `${Math.min(hit.x + 14, matrixCanvas.clientWidth - 260)}px`;
+      matrixTooltip.style.top = `${Math.max(8, hit.y + 12)}px`;
+      matrixTooltip.hidden = false;
+    } else {
+      matrixTooltip.hidden = true;
+    }
+  });
+
+  matrixCanvas.addEventListener("pointerup", () => {
+    const ms = app.matrixState;
+    if (!ms) return;
+    ms.panStart = null;
+    matrixCanvas.classList.remove("dragging");
+  });
+
+  matrixCanvas.addEventListener("pointerleave", () => {
+    const ms = app.matrixState;
+    if (!ms) return;
+    ms.hoverRow = -1;
+    ms.hoverCol = -1;
+    matrixTooltip.hidden = true;
+    drawMatrixCanvas();
+  });
+
+  matrixCanvas.addEventListener("click", ev => {
+    const ms = app.matrixState;
+    if (!ms || ms.didDrag) return;
+    const hit = matrixHitTest(ev);
+    if (!hit) return;
+    if (hit.inGrid) {
+      const rec = ms.cellMap.get(hit.row * ms.nodes.length + hit.col);
+      if (rec && rec.edges.length > 0) {
+        ms.selectedIdx = -1;
+        inspectEdge(rec.edges[0]);
+        drawMatrixCanvas();
+      }
+    } else if (hit.inRowLabel || hit.inColLabel) {
+      const idx = hit.inRowLabel ? hit.row : hit.col;
+      ms.selectedIdx = idx;
+      inspectGraphItem(ms.nodes[idx]);
+      drawMatrixCanvas();
+    }
+  });
+
+  matrixCanvas.addEventListener("dblclick", ev => {
+    const ms = app.matrixState;
+    if (!ms) return;
+    const hit = matrixHitTest(ev);
+    if (!hit) return;
+    if (hit.inRowLabel || hit.inColLabel) {
+      const idx = hit.inRowLabel ? hit.row : hit.col;
+      activateDrillDown(ms.nodes[idx]);
+    }
+  });
+}
 
 canvas.addEventListener("wheel", ev => {
   ev.preventDefault();
@@ -1966,9 +2843,18 @@ canvas.addEventListener("wheel", ev => {
 
 canvas.addEventListener("pointerdown", ev => {
   if (ev.target.closest(".node, .edge, .group-node, #graph-legend")) return;
+  app.didDrag = false;
   app.panStart = { x: ev.clientX, y: ev.clientY, tx: app.transform.x, ty: app.transform.y };
   canvas.classList.add("dragging");
   canvas.setPointerCapture(ev.pointerId);
+});
+
+canvas.addEventListener("click", ev => {
+  if (ev.target.closest(".node, .edge, .group-node, #graph-legend")) return;
+  if (!app.didDrag && app.pinnedNodeId != null) {
+    clearPinnedFocus();
+  }
+  app.didDrag = false;
 });
 
 const legendEl = document.getElementById("graph-legend");
@@ -1984,8 +2870,11 @@ if (legendToggle && legendEl) {
 
 canvas.addEventListener("pointermove", ev => {
   if (!app.panStart) return;
-  app.transform.x = app.panStart.tx + ev.clientX - app.panStart.x;
-  app.transform.y = app.panStart.ty + ev.clientY - app.panStart.y;
+  const dx = ev.clientX - app.panStart.x;
+  const dy = ev.clientY - app.panStart.y;
+  if (Math.abs(dx) > 4 || Math.abs(dy) > 4) app.didDrag = true;
+  app.transform.x = app.panStart.tx + dx;
+  app.transform.y = app.panStart.ty + dy;
   setTransform();
 });
 
@@ -1996,22 +2885,40 @@ canvas.addEventListener("pointerup", () => {
 
 window.addEventListener("resize", () => {
   if (!app.renderedGraph?.rawNodes?.length) return;
+  if (app.activeRepresentation === "matrix") {
+    drawMatrixCanvas();
+    return;
+  }
   const b = viewport.getBBox();
   fitGraph(b.width || 1, b.height || 1);
 });
 
-/* Initial URL Boot (?project=... or ?graph=...) */
+/* Initial URL Boot (?project=... or ?graph=..., with HTTP auto-discovery fallback) */
 if (typeof ELK === "undefined") {
   setStatus("ELK.js did not load; check internet access.", true);
 }
 const params = new URLSearchParams(window.location.search);
 const bootUrl = params.get("project") || params.get("graph");
 if (bootUrl) {
+  setStatus(`Loading ${bootUrl}…`);
   fetch(bootUrl)
     .then(resp => {
       if (!resp.ok) throw new Error(`Could not load ${bootUrl}: HTTP ${resp.status}`);
       return resp.json();
     })
     .then(json => loadJsonPayload(json, bootUrl))
+    .catch(err => setStatus(err.message, true));
+} else if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+  const defaultUrl = "/data/project.analysis.json";
+  setStatus(`Loading ${defaultUrl}…`);
+  fetch(defaultUrl)
+    .then(resp => {
+      if (!resp.ok) return null;
+      return resp.json();
+    })
+    .then(json => {
+      if (json) return loadJsonPayload(json, defaultUrl);
+      setStatus("No graph loaded");
+    })
     .catch(err => setStatus(err.message, true));
 }

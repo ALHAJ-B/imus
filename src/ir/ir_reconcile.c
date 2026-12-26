@@ -1,7 +1,177 @@
 #include "../../include/ir.h"
 #include "../../include/ir_reconcile.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+/* ============================================================================
+ * O(1) Name-Indexed Symbol Bucket Table (Issue #3 Part 2)
+ * ============================================================================ */
+
+enum {
+    SYM_IDX_FUNC_DEF    = 1u << 0,
+    SYM_IDX_FUNC_DECL   = 1u << 1,
+    SYM_IDX_GLOBAL_VAR  = 1u << 2,
+    SYM_IDX_GLOBAL_DEF  = 1u << 3, /* Non-extern GLOBAL_VARIABLE only */
+    SYM_IDX_ENUM_MEMBER = 1u << 4
+};
+
+typedef struct {
+    const char* name;
+    uint64_t hash;
+    EntityID* ids;
+    size_t count;
+    size_t cap;
+} NameBucket;
+
+typedef struct {
+    NameBucket* buckets;
+    size_t cap;
+    size_t used;
+} NameSymbolIndex;
+
+static uint64_t fnv1a_cstr(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void name_index_destroy(NameSymbolIndex* idx) {
+    if (idx == NULL) {
+        return;
+    }
+    if (idx->buckets != NULL) {
+        for (size_t i = 0; i < idx->cap; i++) {
+            free(idx->buckets[i].ids);
+        }
+        free(idx->buckets);
+    }
+    idx->buckets = NULL;
+    idx->cap = 0;
+    idx->used = 0;
+}
+
+static int name_index_grow(NameSymbolIndex* idx, size_t new_cap) {
+    NameBucket* nb = (NameBucket*)calloc(new_cap, sizeof(NameBucket));
+    if (nb == NULL) {
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < idx->cap; i++) {
+        if (idx->buckets[i].name == NULL) {
+            continue;
+        }
+        size_t pos = (size_t)(idx->buckets[i].hash & mask);
+        while (nb[pos].name != NULL) {
+            pos = (pos + 1) & mask;
+        }
+        nb[pos] = idx->buckets[i];
+    }
+    free(idx->buckets);
+    idx->buckets = nb;
+    idx->cap = new_cap;
+    return 0;
+}
+
+static int name_index_insert(NameSymbolIndex* idx, const char* name, EntityID id) {
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    if (idx->cap == 0) {
+        if (name_index_grow(idx, 256) != 0) {
+            return -1;
+        }
+    } else if ((idx->used + 1) * 10 >= idx->cap * 7) {
+        if (name_index_grow(idx, idx->cap * 2) != 0) {
+            return -1;
+        }
+    }
+
+    uint64_t h = fnv1a_cstr(name);
+    size_t mask = idx->cap - 1;
+    size_t pos = (size_t)(h & mask);
+    while (idx->buckets[pos].name != NULL) {
+        if (idx->buckets[pos].hash == h && strcmp(idx->buckets[pos].name, name) == 0) {
+            break;
+        }
+        pos = (pos + 1) & mask;
+    }
+
+    NameBucket* b = &idx->buckets[pos];
+    if (b->name == NULL) {
+        b->name = name;
+        b->hash = h;
+        idx->used++;
+    }
+    if (b->count == b->cap) {
+        size_t ncap = (b->cap == 0) ? 4 : (b->cap * 2);
+        EntityID* grown = (EntityID*)realloc(b->ids, ncap * sizeof(EntityID));
+        if (grown == NULL) {
+            return -1;
+        }
+        b->ids = grown;
+        b->cap = ncap;
+    }
+    b->ids[b->count++] = id;
+    return 0;
+}
+
+static const NameBucket* name_index_find(const NameSymbolIndex* idx, const char* name) {
+    if (idx == NULL || idx->cap == 0 || name == NULL || name[0] == '\0') {
+        return NULL;
+    }
+    uint64_t h = fnv1a_cstr(name);
+    size_t mask = idx->cap - 1;
+    size_t pos = (size_t)(h & mask);
+    while (idx->buckets[pos].name != NULL) {
+        if (idx->buckets[pos].hash == h && strcmp(idx->buckets[pos].name, name) == 0) {
+            return &idx->buckets[pos];
+        }
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
+
+static bool entity_matches_index_mask(const IREntity* e, unsigned mask) {
+    if (e == NULL || e->name == NULL || e->name[0] == '\0') {
+        return false;
+    }
+    switch (e->type) {
+        case IR_TYPE_FUNCTION_DEF:
+            return (mask & SYM_IDX_FUNC_DEF) != 0;
+        case IR_TYPE_FUNCTION_DECL:
+            return (mask & SYM_IDX_FUNC_DECL) != 0;
+        case IR_TYPE_GLOBAL_VARIABLE:
+            if ((mask & SYM_IDX_GLOBAL_VAR) != 0) return true;
+            if ((mask & SYM_IDX_GLOBAL_DEF) != 0 && e->storage_class != IR_STORAGE_EXTERN) return true;
+            return false;
+        case IR_TYPE_ENUM_MEMBER:
+            return (mask & SYM_IDX_ENUM_MEMBER) != 0;
+        default:
+            return false;
+    }
+}
+
+static int name_index_build(NameSymbolIndex* idx, const IR* ir, unsigned mask) {
+    idx->buckets = NULL;
+    idx->cap = 0;
+    idx->used = 0;
+
+    size_t count = ir_entity_count(ir);
+    for (EntityID id = 1; id <= (EntityID)count; id++) {
+        const IREntity* e = ir_get_entity_const(ir, id);
+        if (entity_matches_index_mask(e, mask)) {
+            if (name_index_insert(idx, e->name, id) != 0) {
+                name_index_destroy(idx);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
 
 IRReconcileConfig ir_reconcile_default_config(void) {
     IRReconcileConfig cfg = {
@@ -194,8 +364,9 @@ int ir_reconcile_symbols_ex(
     int reconciled_count = 0;
 
     /*
-     * Pass 1: Mark self-definitions and clear stale declaration links.
+     * Pass 1: Mark self-definitions, clear stale declaration links, and build O(1) definition index.
      */
+    NameSymbolIndex def_index = {0};
     for (size_t i = 1; i <= count; i++) {
         IREntity* e = ir_get_entity(ir, (EntityID)i);
         if (e == NULL) {
@@ -208,8 +379,17 @@ int ir_reconcile_symbols_ex(
             e->type == IR_TYPE_ENUM_DEF ||
             (e->type == IR_TYPE_GLOBAL_VARIABLE && e->storage_class != IR_STORAGE_EXTERN)) {
             e->definition_id = e->id;
+            e->resolution_state = RES_INTERNAL;
+            if ((e->type == IR_TYPE_FUNCTION_DEF || e->type == IR_TYPE_GLOBAL_VARIABLE) &&
+                e->name != NULL && e->name[0] != '\0') {
+                if (name_index_insert(&def_index, e->name, e->id) != 0) {
+                    name_index_destroy(&def_index);
+                    return -1;
+                }
+            }
         } else if (is_reconcilable_declaration(e)) {
             e->definition_id = IR_INVALID_ID;
+            e->resolution_state = RES_UNCHECKED;
         }
     }
 
@@ -232,58 +412,63 @@ int ir_reconcile_symbols_ex(
         EntityID matched_def_id = IR_INVALID_ID;
         size_t match_count = 0;
 
-        for (size_t j = 1; j <= count; j++) {
-            const IREntity* candidate = ir_get_entity_const(ir, (EntityID)j);
-            if (!is_matching_definition_kind(decl, candidate) ||
-                candidate->name == NULL ||
-                strcmp(candidate->name, decl->name) != 0) {
-                continue;
-            }
-
-            if (candidate->linkage == IR_LINKAGE_NONE || candidate->linkage == IR_LINKAGE_INVALID) {
-                continue;
-            }
-            if (candidate->linkage == IR_LINKAGE_UNKNOWN && effective_cfg.strict_linkage) {
-                continue;
-            }
-
-            bool same_tu = entities_share_tu(tu_table, decl, candidate);
-
-            if (decl->linkage == IR_LINKAGE_INTERNAL) {
-                /* Internal (`static`) declarations bind strictly to internal definitions in the same TU */
-                if (candidate->linkage != IR_LINKAGE_INTERNAL || !same_tu) {
+        const NameBucket* bucket = name_index_find(&def_index, decl->name);
+        if (bucket != NULL) {
+            for (size_t bi = 0; bi < bucket->count; bi++) {
+                const IREntity* candidate = ir_get_entity_const(ir, bucket->ids[bi]);
+                if (!is_matching_definition_kind(decl, candidate)) {
                     continue;
                 }
-            } else if (decl->linkage == IR_LINKAGE_EXTERNAL) {
-                /* External declarations never bind to internal (`static`) definitions */
-                if (candidate->linkage == IR_LINKAGE_INTERNAL) {
+
+                if (candidate->linkage == IR_LINKAGE_NONE || candidate->linkage == IR_LINKAGE_INVALID) {
                     continue;
                 }
-            } else {
-                /* Legacy unenriched IR_LINKAGE_UNKNOWN mode: never cross-bind to another file's static def */
-                if (candidate->linkage == IR_LINKAGE_INTERNAL && !same_tu) {
+                if (candidate->linkage == IR_LINKAGE_UNKNOWN && effective_cfg.strict_linkage) {
                     continue;
                 }
-            }
 
-            if (effective_cfg.enforce_type_match &&
-                !types_canonically_compatible(ir, decl->type_id, candidate->type_id)) {
-                continue;
-            }
+                bool same_tu = entities_share_tu(tu_table, decl, candidate);
 
-            if (matched_def_id != candidate->id) {
-                matched_def_id = candidate->id;
-                match_count++;
+                if (decl->linkage == IR_LINKAGE_INTERNAL) {
+                    /* Internal (`static`) declarations bind strictly to internal definitions in the same TU */
+                    if (candidate->linkage != IR_LINKAGE_INTERNAL || !same_tu) {
+                        continue;
+                    }
+                } else if (decl->linkage == IR_LINKAGE_EXTERNAL) {
+                    /* External declarations never bind to internal (`static`) definitions */
+                    if (candidate->linkage == IR_LINKAGE_INTERNAL) {
+                        continue;
+                    }
+                } else {
+                    /* Legacy unenriched IR_LINKAGE_UNKNOWN mode: never cross-bind to another file's static def */
+                    if (candidate->linkage == IR_LINKAGE_INTERNAL && !same_tu) {
+                        continue;
+                    }
+                }
+
+                if (effective_cfg.enforce_type_match &&
+                    !types_canonically_compatible(ir, decl->type_id, candidate->type_id)) {
+                    continue;
+                }
+
+                if (matched_def_id != candidate->id) {
+                    matched_def_id = candidate->id;
+                    match_count++;
+                }
             }
         }
 
         /* Only bind when there is a single unambiguous definition */
         if (match_count == 1 && matched_def_id != IR_INVALID_ID) {
             decl->definition_id = matched_def_id;
+            decl->resolution_state = RES_INTERNAL;
             reconciled_count++;
+        } else {
+            decl->resolution_state = RES_EXTERNAL;
         }
     }
 
+    name_index_destroy(&def_index);
     return reconciled_count;
 }
 
@@ -409,10 +594,14 @@ static EdgeID next_available_edge_id(const IR* ir) {
 static EntityID resolve_callee_definition(
     const IR* ir,
     const TUTable* tu_table,
+    const NameSymbolIndex* fn_index,
     const IREntity* caller_fn,
     const IREntity* call_ent
 ) {
-    size_t count = ir_entity_count(ir);
+    const NameBucket* bucket = name_index_find(fn_index, call_ent->name);
+    if (bucket == NULL) {
+        return IR_INVALID_ID;
+    }
 
     /*
      * Priority 1: Same-TU / same-file definition (binds `static` internal functions
@@ -420,12 +609,9 @@ static EntityID resolve_callee_definition(
      */
     EntityID same_tu_def = IR_INVALID_ID;
     size_t same_tu_def_matches = 0;
-    for (EntityID id = 1; id <= count; id++) {
-        const IREntity* cand = ir_get_entity_const(ir, id);
-        if (cand == NULL ||
-            cand->type != IR_TYPE_FUNCTION_DEF ||
-            cand->name == NULL ||
-            strcmp(cand->name, call_ent->name) != 0) {
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
+        if (cand == NULL || cand->type != IR_TYPE_FUNCTION_DEF) {
             continue;
         }
         if (entities_share_tu(tu_table, caller_fn, cand)) {
@@ -450,12 +636,9 @@ static EntityID resolve_callee_definition(
     bool saw_same_tu_decl = false;
     EntityID same_tu_resolved = IR_INVALID_ID;
     size_t same_tu_resolved_matches = 0;
-    for (EntityID id = 1; id <= count; id++) {
-        const IREntity* cand = ir_get_entity_const(ir, id);
-        if (cand == NULL ||
-            cand->type != IR_TYPE_FUNCTION_DECL ||
-            cand->name == NULL ||
-            strcmp(cand->name, call_ent->name) != 0) {
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
+        if (cand == NULL || cand->type != IR_TYPE_FUNCTION_DECL) {
             continue;
         }
         if (entities_share_tu(tu_table, caller_fn, cand)) {
@@ -478,12 +661,9 @@ static EntityID resolve_callee_definition(
      */
     EntityID ext_def = IR_INVALID_ID;
     size_t ext_def_matches = 0;
-    for (EntityID id = 1; id <= count; id++) {
-        const IREntity* cand = ir_get_entity_const(ir, id);
-        if (cand == NULL ||
-            cand->type != IR_TYPE_FUNCTION_DEF ||
-            cand->name == NULL ||
-            strcmp(cand->name, call_ent->name) != 0) {
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
+        if (cand == NULL || cand->type != IR_TYPE_FUNCTION_DEF) {
             continue;
         }
         if (cand->linkage == IR_LINKAGE_INTERNAL ||
@@ -506,6 +686,11 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
         return -1;
     }
 
+    NameSymbolIndex fn_index = {0};
+    if (name_index_build(&fn_index, ir, SYM_IDX_FUNC_DEF | SYM_IDX_FUNC_DECL) != 0) {
+        return -1;
+    }
+
     EdgeID next_edge_id = next_available_edge_id(ir);
     size_t count = ir_entity_count(ir);
     int edges_added = 0;
@@ -517,6 +702,7 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
         }
 
         call_ent->definition_id = IR_INVALID_ID;
+        call_ent->resolution_state = RES_EXTERNAL;
 
         /* Indirect calls (NULL callee name) remain unresolved without inventing definitions */
         if (call_ent->name == NULL || call_ent->name[0] == '\0') {
@@ -533,12 +719,13 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
             continue;
         }
 
-        EntityID callee_def_id = resolve_callee_definition(ir, tu_table, caller_fn, call_ent);
+        EntityID callee_def_id = resolve_callee_definition(ir, tu_table, &fn_index, caller_fn, call_ent);
         if (callee_def_id == IR_INVALID_ID) {
             continue;
         }
 
         call_ent->definition_id = callee_def_id;
+        call_ent->resolution_state = RES_INTERNAL;
 
         if (!has_matching_call_edge(caller_fn, callee_def_id, call_ent->source_range)) {
             IREdge edge = {
@@ -549,12 +736,14 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
                 .source_range = call_ent->source_range
             };
             if (ir_add_edge(ir, &edge) != 0) {
+                name_index_destroy(&fn_index);
                 return -1;
             }
             edges_added++;
         }
     }
 
+    name_index_destroy(&fn_index);
     return edges_added;
 }
 
@@ -595,6 +784,7 @@ static EntityID find_enum_member_in_scope(const IR* ir, EntityID scope_id, const
 static EntityID resolve_reference_in_ir(
     const IR* ir,
     const TUTable* tu_table,
+    const NameSymbolIndex* sym_index,
     const IREntity* ref_ent
 ) {
     if (ir == NULL || ref_ent == NULL || ref_ent->name == NULL || ref_ent->name[0] == '\0') {
@@ -657,19 +847,22 @@ static EntityID resolve_reference_in_ir(
         guard++;
     }
 
+    const NameBucket* bucket = name_index_find(sym_index, ref_ent->name);
+    if (bucket == NULL) {
+        return IR_INVALID_ID;
+    }
+
     const IREntity* anchor = tu_owner != NULL ? tu_owner : ref_ent;
 
     /* 2. File-scope / same-TU definitions & declarations */
     EntityID same_tu_decl = IR_INVALID_ID;
-    for (EntityID id = 1; id <= (EntityID)total; id++) {
-        const IREntity* cand = ir_get_entity_const(ir, id);
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
         if (cand == NULL) {
             continue;
         }
 
         if (cand->type == IR_TYPE_ENUM_MEMBER &&
-            cand->name != NULL &&
-            strcmp(cand->name, ref_ent->name) == 0 &&
             entities_share_tu(tu_table, anchor, cand)) {
             return cand->id;
         }
@@ -677,8 +870,6 @@ static EntityID resolve_reference_in_ir(
         if ((cand->type == IR_TYPE_GLOBAL_VARIABLE ||
              cand->type == IR_TYPE_FUNCTION_DEF ||
              cand->type == IR_TYPE_FUNCTION_DECL) &&
-            cand->name != NULL &&
-            strcmp(cand->name, ref_ent->name) == 0 &&
             entities_share_tu(tu_table, anchor, cand)) {
             EntityID resolved = resolve_definition(ir, cand);
             if (resolved != IR_INVALID_ID) {
@@ -697,12 +888,10 @@ static EntityID resolve_reference_in_ir(
     /* 3. Cross-file unique external global/function definition (respecting static linkage) */
     EntityID ext_def = IR_INVALID_ID;
     size_t ext_matches = 0;
-    for (EntityID id = 1; id <= (EntityID)total; id++) {
-        const IREntity* cand = ir_get_entity_const(ir, id);
+    for (size_t bi = 0; bi < bucket->count; bi++) {
+        const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
         if (cand == NULL ||
-            (cand->type != IR_TYPE_GLOBAL_VARIABLE && cand->type != IR_TYPE_FUNCTION_DEF) ||
-            cand->name == NULL ||
-            strcmp(cand->name, ref_ent->name) != 0) {
+            (cand->type != IR_TYPE_GLOBAL_VARIABLE && cand->type != IR_TYPE_FUNCTION_DEF)) {
             continue;
         }
         if (cand->linkage == IR_LINKAGE_INTERNAL ||
@@ -731,6 +920,15 @@ int ir_resolve_references(IR* ir, const TUTable* tu_table) {
         return -1;
     }
 
+    NameSymbolIndex sym_index = {0};
+    if (name_index_build(
+            &sym_index,
+            ir,
+            SYM_IDX_FUNC_DEF | SYM_IDX_FUNC_DECL | SYM_IDX_GLOBAL_VAR | SYM_IDX_ENUM_MEMBER
+        ) != 0) {
+        return -1;
+    }
+
     size_t count = ir_entity_count(ir);
     int resolved_count = 0;
 
@@ -739,12 +937,17 @@ int ir_resolve_references(IR* ir, const TUTable* tu_table) {
         if (ent == NULL || ent->type != IR_TYPE_REFERENCE_EXPR) {
             continue;
         }
-        EntityID target_id = resolve_reference_in_ir(ir, tu_table, ent);
+        EntityID target_id = resolve_reference_in_ir(ir, tu_table, &sym_index, ent);
         if (target_id != IR_INVALID_ID) {
             ent->definition_id = target_id;
+            ent->resolution_state = RES_INTERNAL;
             resolved_count++;
+        } else {
+            ent->definition_id = IR_INVALID_ID;
+            ent->resolution_state = RES_EXTERNAL;
         }
     }
 
+    name_index_destroy(&sym_index);
     return resolved_count;
 }

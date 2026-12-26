@@ -15,6 +15,8 @@ typedef struct {
   FrontendKind frontend;
   bool auto_reconcile;              /* Default: true */
   bool auto_resolve_calls;          /* Default: true */
+  bool allow_partial_reconcile;     /* Default: false (set true to reconcile even when some files fail) */
+  bool fallback_to_treesitter;      /* Default: false (set true to fall back to Tree-sitter on Clang failure) */
   IRReconcileConfig reconcile_config;
   const char* const* clang_args;    /* Optional compiler arguments for Clang frontend */
   int num_clang_args;
@@ -27,6 +29,7 @@ typedef struct {
   size_t discovered_files;
   size_t ingested_files;
   size_t failed_files;
+  size_t fallback_files;            /* Files recovered via Tree-sitter fallback when Clang failed */
   bool input_complete;
   bool postprocessing_complete;
   bool complete;

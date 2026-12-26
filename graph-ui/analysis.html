@@ -19,11 +19,15 @@
       --muted: #64748b;
       --blue: #2563eb;
       --blue-soft: #eff6ff;
-      --violet: #7c3aed;
-      --rose: #e11d48;
-      --teal: #0d9488;
-      --amber: #d97706;
-      --slate: #475569;
+      --edge-call: #15803d;
+      --edge-include: #ea580c;
+      --edge-decl: #c026d3;
+      --edge-data: #0066ff;
+      --edge-control: #dc2626;
+      --edge-flow: #334155;
+      --edge-memory: #9333ea;
+      --edge-unresolved: #ca8a04;
+      --edge-type: #0d9488;
       --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     * { box-sizing: border-box; }
@@ -90,24 +94,48 @@
     #canvas-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(#dbe3ee .85px, transparent .85px); background-size: 20px 20px; }
     #canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
     #canvas.dragging { cursor: grabbing; }
+    #matrix-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; background: #ffffff; cursor: crosshair; touch-action: none; user-select: none; }
+    #matrix-canvas.dragging { cursor: grabbing; }
+    #canvas[hidden], #matrix-canvas[hidden] { display: none !important; }
+    #matrix-tooltip { position: absolute; pointer-events: none; z-index: 5; max-width: 340px; padding: 6px 9px; border-radius: 6px; background: rgba(15, 23, 42, 0.94); color: #f8fafc; font: 11px/1.4 var(--mono); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25); white-space: pre-line; }
+    #matrix-tooltip[hidden] { display: none !important; }
     #empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 28px; color: var(--muted); text-align: center; pointer-events: none; line-height: 1.6; }
     #empty[hidden] { display: none; }
     #status { position: absolute; bottom: 10px; left: 12px; max-width: calc(100% - 24px); padding: 4px 8px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); background: rgba(255,255,255,.94); font: 10px var(--mono); }
     #status.error { color: #be123c; border-color: #fecdd3; background: #fff1f2; }
 
     /* SVG Edges & Nodes */
-    .edge { fill: none; stroke-width: 1.85px; stroke-linecap: round; stroke-linejoin: round; cursor: pointer; }
+    .edge { fill: none; stroke-width: 1.9px; stroke-linecap: round; stroke-linejoin: round; cursor: pointer; transition: opacity 120ms ease; }
     .edge:hover { stroke-width: 2.8px; }
-    .edge.data { stroke: var(--blue); }
-    .edge.memory { stroke: var(--rose); stroke-dasharray: 6 4; }
-    .edge.control { stroke: var(--violet); }
-    .edge.flow { stroke: var(--slate); }
-    .edge.include { stroke: var(--teal); }
-    .edge.call { stroke: #16a34a; }
-    .edge.unresolved { stroke: var(--amber); stroke-dasharray: 5 3.5; }
-    .edge.type { stroke: #0284c7; stroke-dasharray: 2 3; }
-    .edge.decl { stroke: #6366f1; }
-    .edge-label { fill: #475569; font: 8.5px var(--mono); pointer-events: none; }
+    .edge.data { stroke: var(--edge-data); }
+    .edge.memory { stroke: var(--edge-memory); stroke-dasharray: 6 4; }
+    .edge.control { stroke: var(--edge-control); }
+    .edge.flow { stroke: var(--edge-flow); }
+    .edge.include { stroke: var(--edge-include); }
+    .edge.call { stroke: var(--edge-call); }
+    .edge.unresolved { stroke: var(--edge-unresolved); stroke-dasharray: 5 3.5; }
+    .edge.type { stroke: var(--edge-type); stroke-dasharray: 2 3; }
+    .edge.decl { stroke: var(--edge-decl); }
+    .edge-label { fill: #475569; font: 8.5px var(--mono); pointer-events: none; transition: opacity 120ms ease; }
+
+    /* Transitive Dependency Focus / Dim Highlight */
+    .node, .group-node { transition: opacity 120ms ease; }
+    #viewport.has-focus .node:not(.focus-active) { opacity: 0.14; }
+    #viewport.has-focus .group-node:not(.focus-active) { opacity: 0.16; }
+    #viewport.has-focus .edge:not(.focus-active) { opacity: 0.08; }
+    #viewport.has-focus .edge-label:not(.focus-active) { opacity: 0.08; }
+    #viewport.has-focus .node.focus-active { opacity: 1; }
+    #viewport.has-focus .node.focus-origin rect { stroke: var(--blue); stroke-width: 2.6px; }
+    #viewport.has-focus .group-node.focus-origin > rect { stroke-width: 2.5px; }
+    #viewport.has-focus .edge.focus-active { opacity: 1; stroke-width: 2.45px; }
+    #viewport.has-focus .edge-label.focus-active { opacity: 1; font-weight: 600; }
+
+    /* Dense-Graph De-clutter Mode (> 80 edges): faint background lines until hover/click */
+    #viewport.dense-graph .edge { opacity: 0.14; stroke-width: 1.25px; }
+    #viewport.dense-graph .edge-label { display: none; }
+    #viewport.dense-graph.has-focus .edge:not(.focus-active) { opacity: 0.04; }
+    #viewport.dense-graph.has-focus .edge.focus-active { opacity: 1; stroke-width: 2.45px; }
+    #viewport.dense-graph.has-focus .edge-label.focus-active { display: block; opacity: 1; font-weight: 600; }
 
     /* Floating Collapsible Graph Legend (Arrows & Box Colors) */
     .graph-legend { width: 296px; max-height: calc(100% - 24px); position: absolute; bottom: 10px; right: 12px; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 4px 16px rgba(15, 23, 42, 0.09); z-index: 2; }
@@ -141,7 +169,7 @@
     .group-sub { fill: var(--muted); font: 9px var(--mono); pointer-events: none; }
 
     .node { cursor: pointer; }
-    .node rect { fill: #fff; stroke: #cbd5e1; stroke-width: 1.1px; filter: drop-shadow(0 1px 3px rgba(15,23,42,.07)); }
+    .node rect { fill: #fff; stroke: #cbd5e1; stroke-width: 1.25px; }
     .node.module rect { fill: #eff6ff; stroke: #93c5fd; }
     .node.file-hdr rect { fill: #fffbeb; stroke: #fcd34d; }
     .node.file-src rect { fill: #f0f9ff; stroke: #7dd3fc; }
@@ -197,6 +225,7 @@
     </div>
     <div class="toolbar" aria-label="Graph controls">
       <label>Graph <select id="graph-kind" disabled><option>Load export</option></select></label>
+      <label>View <select id="view-mode" disabled><option value="auto">Auto (Density)</option><option value="node-link">Node-Link (ELK)</option><option value="focus-grid">Focus Grid</option><option value="matrix">Matrix (DSM)</option></select></label>
       <label>Edges <select id="edge-filter" disabled><option value="all">All edges</option></select></label>
       <label>Labels <select id="label-mode" disabled><option value="name">Summary</option><option value="source">Source / Path</option></select></label>
       <button id="fit-button" type="button" disabled>Fit</button>
@@ -237,18 +266,20 @@
     <section id="canvas-pane" aria-label="Interactive graph canvas">
       <svg id="canvas" role="img" aria-label="Program analysis graph">
         <defs>
-          <marker id="arrow-data" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"></path></marker>
-          <marker id="arrow-memory" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#e11d48"></path></marker>
-          <marker id="arrow-control" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"></path></marker>
-          <marker id="arrow-flow" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"></path></marker>
-          <marker id="arrow-include" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0d9488"></path></marker>
-          <marker id="arrow-call" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#16a34a"></path></marker>
-          <marker id="arrow-unresolved" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#d97706"></path></marker>
-          <marker id="arrow-type" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0284c7"></path></marker>
-          <marker id="arrow-decl" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#6366f1"></path></marker>
+          <marker id="arrow-data" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0066ff"></path></marker>
+          <marker id="arrow-memory" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#9333ea"></path></marker>
+          <marker id="arrow-control" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#dc2626"></path></marker>
+          <marker id="arrow-flow" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"></path></marker>
+          <marker id="arrow-include" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#ea580c"></path></marker>
+          <marker id="arrow-call" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"></path></marker>
+          <marker id="arrow-unresolved" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#ca8a04"></path></marker>
+          <marker id="arrow-type" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0d9488"></path></marker>
+          <marker id="arrow-decl" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#c026d3"></path></marker>
         </defs>
         <g id="viewport"></g>
       </svg>
+      <canvas id="matrix-canvas" hidden aria-label="Dependency Structure Matrix"></canvas>
+      <div id="matrix-tooltip" hidden></div>
       <div id="empty">
         <div>
           <strong>IMUS Multi-Level Graph Explorer</strong><br>
@@ -267,15 +298,15 @@
               <tr><th>Arrow</th><th>Meaning</th></tr>
             </thead>
             <tbody>
-              <tr><td class="key-col"><span class="arrow-key" style="color:#16a34a"></span>Call</td><td>Direct resolved function call</td></tr>
-              <tr><td class="key-col"><span class="arrow-key" style="color:#0d9488"></span>Include</td><td><code>#include</code> file dependency</td></tr>
-              <tr><td class="key-col"><span class="arrow-key" style="color:#6366f1"></span>Decl / Ref</td><td>Decl ↔ Def or global/fn ref</td></tr>
-              <tr><td class="key-col"><span class="arrow-key" style="color:#2563eb"></span>Data Flow</td><td>Value / def-use dependency</td></tr>
-              <tr><td class="key-col"><span class="arrow-key" style="color:#7c3aed"></span>Control Dep</td><td>Branch / predicate control</td></tr>
-              <tr><td class="key-col"><span class="arrow-key" style="color:#475569"></span>Control Flow</td><td>CFG execution path transfer</td></tr>
-              <tr><td class="key-col"><span class="arrow-key dashed" style="color:#e11d48"></span>Memory Dep</td><td>Load/store or alias dependency</td></tr>
-              <tr><td class="key-col"><span class="arrow-key dashed" style="color:#d97706"></span>Unresolved</td><td>External or indirect target</td></tr>
-              <tr><td class="key-col"><span class="arrow-key dotted" style="color:#0284c7"></span>Type Ref</td><td>Struct / union / typedef use</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#15803d"></span>Call</td><td>Direct resolved function call</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#ea580c"></span>Include</td><td><code>#include</code> file dependency</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#c026d3"></span>Decl / Ref</td><td>Decl ↔ Def or global/fn ref</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#0066ff"></span>Data Flow</td><td>Value / def-use dependency</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#dc2626"></span>Control Dep</td><td>Branch / predicate control</td></tr>
+              <tr><td class="key-col"><span class="arrow-key" style="color:#334155"></span>Control Flow</td><td>CFG execution path transfer</td></tr>
+              <tr><td class="key-col"><span class="arrow-key dashed" style="color:#9333ea"></span>Memory Dep</td><td>Load/store or alias dependency</td></tr>
+              <tr><td class="key-col"><span class="arrow-key dashed" style="color:#ca8a04"></span>Unresolved</td><td>External or indirect target</td></tr>
+              <tr><td class="key-col"><span class="arrow-key dotted" style="color:#0d9488"></span>Type Ref</td><td>Struct / union / typedef use</td></tr>
             </tbody>
           </table>
           <table class="legend-table" aria-label="Box colors and border styles">

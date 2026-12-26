@@ -9,6 +9,9 @@ ARFLAGS ?= rcs
 
 SRC_DIR ?= src
 INC_DIR ?= include
+PREFIX ?= /usr/local
+USER_PREFIX ?= $(HOME)/.local
+LOCAL_PREFIX ?= $(CURDIR)/.local
 
 # Detect OS (macOS vs Linux/Alpine) and separate default BUILD_DIR to prevent
 # Mach-O / ELF archive collisions when sharing the workspace with a Linux VM.
@@ -21,7 +24,7 @@ ifeq ($(UNAME_S),Darwin)
     CLANG_RESOURCE_DIR ?= $(shell $(CLANG_DRIVER) -print-resource-dir 2>/dev/null)
     MACOS_SDK_PATH ?= $(shell xcrun --show-sdk-path 2>/dev/null)
     CLANG_CFLAGS ?= -I$(LLVM_PREFIX)/include
-    CLANG_LDFLAGS ?= -L$(LLVM_PREFIX)/lib -lclang
+    CLANG_LDFLAGS ?= -L$(LLVM_PREFIX)/lib -lclang -pthread
     ifneq ($(and $(wildcard $(BREW_PREFIX)/include/tree_sitter/api.h),$(wildcard $(BREW_PREFIX)/lib/libtree-sitter-c.*)),)
         HAS_TREESITTER ?= 1
         TS_CFLAGS ?= -I$(BREW_PREFIX)/include
@@ -44,7 +47,7 @@ else
     CLANG_DRIVER ?= $(CC)
     CLANG_RESOURCE_DIR ?= $(shell $(CLANG_DRIVER) -print-resource-dir 2>/dev/null)
     CLANG_CFLAGS ?= $(if $(LLVM_INCLUDEDIR),-I$(LLVM_INCLUDEDIR),)
-    CLANG_LDFLAGS ?= $(if $(LLVM_LIBDIR),-L$(LLVM_LIBDIR) )-lclang
+    CLANG_LDFLAGS ?= $(if $(LLVM_LIBDIR),-L$(LLVM_LIBDIR) )-lclang -pthread
     TS_CFLAGS ?=
     TS_LDFLAGS ?= -ltree-sitter -ltree-sitter-c
     CLANG_BUILTIN_DEFS = $(if $(CLANG_RESOURCE_DIR),-DIMUS_CLANG_RESOURCE_DIR=\"$(CLANG_RESOURCE_DIR)\",)
@@ -87,7 +90,7 @@ CFG_LIB = $(BUILD_DIR)/libcfg.a
 DFG_LIB = $(BUILD_DIR)/libdfg.a
 EXPORT_LIB = $(BUILD_DIR)/libexport.a
 
-.PHONY: all clean test test_pdg test_cli test_clang test_treesitter test_ingestion test_all test_os_programs test_custom test_benchmark
+.PHONY: all clean rebuild imus doctor bootstrap bootstrap-check install install-user install-local uninstall test test_pdg test_cli test_clang test_treesitter test_ingestion test_all test_install test_os_programs test_custom test_benchmark
 
 all: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
 
@@ -181,7 +184,7 @@ test: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
 	$(CC) $(CFLAGS) tests/test_dfg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $(BUILD_DIR)/tests/test_dfg
 	$(CC) $(CFLAGS) -Iexperiments/pdg_proto experiments/pdg_proto/pdg.c experiments/pdg_proto/pdg_json.c experiments/pdg_proto/test_pdg.c -L$(BUILD_DIR) -ldfg -lcfg -lir -o $(BUILD_DIR)/tests/test_pdg
 	$(CC) $(CFLAGS) -Iexperiments/pdg_proto experiments/pdg_proto/pdg.c tests/test_export_json.c -L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu -o $(BUILD_DIR)/tests/test_export_json
-	$(CC) $(CFLAGS) -ICLI -DCLI_NO_MAIN tests/test_cli.c CLI/cli.c -o $(BUILD_DIR)/tests/test_cli
+	$(CC) $(CFLAGS) -ICLI -DCLI_NO_MAIN -DCLI_DRY_RUN -DIMUS_GRAPH_UI_DIR=\"$(CURDIR)/graph-ui\" tests/test_cli.c CLI/cli.c -o $(BUILD_DIR)/tests/test_cli
 	@echo "Running core IR unit tests..."
 	@$(BUILD_DIR)/tests/test_ir
 	@echo ""
@@ -206,8 +209,28 @@ test_pdg: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB)
 
 test_cli:
 	@mkdir -p $(BUILD_DIR)/tests
-	$(CC) $(CFLAGS) -ICLI -DCLI_NO_MAIN tests/test_cli.c CLI/cli.c -o $(BUILD_DIR)/tests/test_cli
+	$(CC) $(CFLAGS) -ICLI -DCLI_NO_MAIN -DCLI_DRY_RUN -DIMUS_GRAPH_UI_DIR=\"$(CURDIR)/graph-ui\" tests/test_cli.c CLI/cli.c -o $(BUILD_DIR)/tests/test_cli
 	@$(BUILD_DIR)/tests/test_cli
+
+# Standalone IMUS CLI Executable (analyse / analysis / visualize / version)
+IMUS_BIN = $(BUILD_DIR)/imus
+$(IMUS_BIN): CLI/cli.c CLI/cli.h \
+		experiments/pdg_proto/pdg.c \
+		$(INGESTION_FRONTEND_OBJS) \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		$(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(INGESTION_FRONTEND_CFLAGS) -ICLI -Iexperiments/pdg_proto \
+		-DIMUS_GRAPH_UI_DIR=\"$(CURDIR)/graph-ui\" \
+		-DIMUS_CLI_EXTRA_INCLUDE=\"$(firstword $(CLANG_CFLAGS))\" \
+		CLI/cli.c experiments/pdg_proto/pdg.c \
+		$(INGESTION_FRONTEND_OBJS) \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		-L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu \
+		$(INGESTION_FRONTEND_LDFLAGS) -o $@
+	@echo "Built $@"
+
+imus: $(IMUS_BIN)
 
 # Clang Frontend Object
 $(BUILD_DIR)/analysis/frontend_clang.o: $(SRC_DIR)/analysis/frontend_clang.c
@@ -215,10 +238,10 @@ $(BUILD_DIR)/analysis/frontend_clang.o: $(SRC_DIR)/analysis/frontend_clang.c
 	$(CC) $(CFLAGS) $(DEPFLAGS) $(CLANG_CFLAGS) $(CLANG_BUILTIN_DEFS) -c $< -o $@
 
 # Clang Extraction Test (requires libclang)
-test_clang: $(TARGET_LIB) $(CFG_LIB) $(DFG_LIB) $(BUILD_DIR)/analysis/frontend_clang.o
+test_clang: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(BUILD_DIR)/analysis/frontend_clang.o
 	@mkdir -p $(BUILD_DIR)/tests
 	$(CC) $(CFLAGS) $(CLANG_CFLAGS) tests/test_clang_extraction.c $(BUILD_DIR)/analysis/frontend_clang.o \
-		-L$(BUILD_DIR) -ldfg -lcfg -lir $(CLANG_LDFLAGS) -o $(BUILD_DIR)/tests/test_clang_extraction
+		-L$(BUILD_DIR) -ldfg -lcfg -lir -ltu $(CLANG_LDFLAGS) -o $(BUILD_DIR)/tests/test_clang_extraction
 	@echo "Running Clang extraction test..."
 	@$(BUILD_DIR)/tests/test_clang_extraction tests/fixtures/basic.c
 	@echo ""
@@ -524,3 +547,57 @@ ALL_DEPS := $(IR_OBJS:.o=.d) $(TU_OBJS:.o=.d) $(CFG_OBJS:.o=.d) $(DFG_OBJS:.o=.d
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all imus
+
+doctor:
+	@bash scripts/doctor.sh
+
+bootstrap-check:
+	@bash scripts/bootstrap.sh --check
+
+bootstrap:
+	@bash scripts/bootstrap.sh
+
+install: all imus
+	@set -e; \
+	DEST="$(DESTDIR)$(PREFIX)"; \
+	MANIFEST="$$DEST/share/imus/install-manifest.txt"; \
+	install -d "$$DEST/bin" "$$DEST/lib" "$$DEST/include/imus" "$$DEST/share/imus/graph-ui"; \
+	: > "$$MANIFEST.tmp"; \
+	install -m 0755 "$(IMUS_BIN)" "$$DEST/bin/imus"; \
+	echo "bin/imus" >> "$$MANIFEST.tmp"; \
+	for lib in $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB); do \
+		bname=$$(basename "$$lib"); \
+		install -m 0644 "$$lib" "$$DEST/lib/$$bname"; \
+		echo "lib/$$bname" >> "$$MANIFEST.tmp"; \
+	done; \
+	for hdr in $$(cd "$(INC_DIR)" && find . -type f -name '*.h' | sort); do \
+		rel="$${hdr#./}"; \
+		install -d "$$DEST/include/imus/$$(dirname "$$rel")"; \
+		install -m 0644 "$(INC_DIR)/$$rel" "$$DEST/include/imus/$$rel"; \
+		echo "include/imus/$$rel" >> "$$MANIFEST.tmp"; \
+	done; \
+	for ui in analysis.html analysis.js index.html graph.js schema.json; do \
+		if [ -f "graph-ui/$$ui" ]; then \
+			install -m 0644 "graph-ui/$$ui" "$$DEST/share/imus/graph-ui/$$ui"; \
+			echo "share/imus/graph-ui/$$ui" >> "$$MANIFEST.tmp"; \
+		fi; \
+	done; \
+	echo "share/imus/install-manifest.txt" >> "$$MANIFEST.tmp"; \
+	mv "$$MANIFEST.tmp" "$$MANIFEST"; \
+	echo "Installed IMUS to $$DEST (manifest: $$MANIFEST)"
+
+install-user:
+	$(MAKE) install PREFIX="$(USER_PREFIX)"
+
+install-local:
+	$(MAKE) install PREFIX="$(LOCAL_PREFIX)"
+
+uninstall:
+	@bash uninstall.sh --prefix "$(DESTDIR)$(PREFIX)"
+
+test_install:
+	@bash tests/test_install.sh
