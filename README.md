@@ -4,6 +4,15 @@
 
 ---
 
+## Visual Demo (`curl` — 637 Files, 4,896 Functions)
+
+![IMUS interactive walkthrough on curl](docs/assets/curl_demo.gif)
+
+*Walkthrough captured directly from `imus analyse` + `imus visualize` on `curl` (`637/637 COMPLETE`, `402,546` IR entities, `4,896` CFGs/DFGs/PDGs in `29.49 s`): Repository Module Dependencies → `lib/` Inspector & Transitive Focus → 60 FPS `<canvas>` Dependency Matrix (`355` nodes, `2,865` edges) → `lib/urlapi.c` File Dependencies → `curl_url_set()` PDG & CFG.*  
+*(Full 1440×900 video: [docs/assets/curl_demo.mp4](docs/assets/curl_demo.mp4) · Stills: [Repository Overview](docs/assets/curl_repo_overview.png) · [`lib/` Matrix DSM](docs/assets/curl_lib_matrix_dsm.png) · [`curl_url_set()` CFG](docs/assets/curl_function_cfg.png))*
+
+---
+
 ## Quick Start
 
 ```sh
