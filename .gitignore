@@ -34,6 +34,9 @@ Thumbs.db
 build/
 build-lima/
 build-pdg-proto/
+.imus/
+.local/
+code_review_webpage/
 *.o
 *.d
 *.a
