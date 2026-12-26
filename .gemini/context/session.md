@@ -220,7 +220,9 @@ Handoff: Status of SQLite & Large-Repo Issues
 4. **Issue #3 Part 2 (`O(1)` Indexed Symbol Lookup) & Default Partial Reconciliation — IMPLEMENTED & VERIFIED:**
    - Added `NameSymbolIndex` in `src/ir/ir_reconcile.c` (`4a`: `21.65 -> 1.13 ms`, `4b`: `850.77 -> 1.98 ms`, `4c`: `967.45 -> 5.46 ms` — **`214.7x` faster**) and `ExportFuncDeclIndex` in `src/export/analysis_json.c` (`8a`: `535.25 -> 337.44 ms`). Core pipeline wall time is now **`1,654.09 ms`** (`9.0x` faster than original `14.86 s`).
    - Enabled `allow_partial_reconcile = true` by default in `CLI/cli.c` (`imus analyse`) so `CALL`/`DECLARES`/`GLOBAL_REF`/`FUNC_REF` graphs work on partial repos (`curl`, `sqlite`) out-of-the-box (`--no-reconcile` disables).
-5. **Remaining Bottlenecks & Verification:**
+5. **Density-Driven Graph Representations & Interactive `<canvas>` DSM — IMPLEMENTED & VERIFIED:**
+   - Added `View` toolbar selector (`Auto (Density) | Node-Link (ELK) | Focus Grid | Matrix (DSM)`) and Retina `<canvas>` Dependency Structure Matrix in `graph-ui/analysis.html` & `graph-ui/analysis.js`. High-density structural graphs (`E > 400`, `V > 150`, or `E/V > 4.0`) auto-switch to the 60 FPS viewport-culled DSM with mutual-cycle highlights, hover tooltips, pan/zoom, click-to-inspect, and double-click drill-down.
+6. **Remaining Bottlenecks & Verification:**
    - Phase 7 PDG Build & Validation (`1,143.59 ms` — `69.1%` of remaining `1.65 s` runtime, dominated by `ts_walk_cst_ex` at `809 ms`).
    - Alpine Linux (`apk`) VM verification of bootstrap/install scripts.
 

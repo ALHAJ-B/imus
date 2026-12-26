@@ -190,3 +190,10 @@ Testing IMUS end-to-end on a fresh Ubuntu VM against `curl` (637 C/header files,
   * **Combined Phases 4a+4b+4c:** `1,839.87 ms` → **`8.57 ms`** (**`214.7×`** faster, `-99.5%`)
   * **8a. Two-Tier JSON Export:** `535.25 ms` → **`337.44 ms`** (**`24.4×`** faster than original `8,245.11 ms`)
   * **Core Pipeline Total (Wall):** **`1,654.09 ms`** (`1.65 s`, **`9.0×`** faster than original `14.86 s`)
+
+### 5.8 Density-Driven Graph Representations & Interactive `<canvas>` Dependency Matrix (DSM)
+* **Files:** [`graph-ui/analysis.html`](../graph-ui/analysis.html), [`graph-ui/analysis.js`](../graph-ui/analysis.js)
+* **Design:** Automatically selects the best representation based on graph type and edge density, with a manual toolbar override (`View: Auto (Density) | Node-Link (ELK) | Focus Grid | Matrix (DSM)`):
+  * **Sparse / Function-Level Flow (`CFG`, `DFG`, `PDG`, or `V <= 80, E <= 80`):** ELK Layered Node-Link diagram.
+  * **Medium Density (`80 < E <= 350`, `V <= 120`):** ELK Layered + `.dense-graph` faint background edges (hover/click highlights transitive chain).
+  * **High Density (`E > 400`, `V > 150`, or `E / V > 4.0` on structural graphs like `curl/lib/`, `sqlite/src/`, `REPO_INCLUDES`, `REPO_CALLS`):** Interactive Retina `<canvas>` **Dependency Structure Matrix (DSM)** — viewport-culled 60 FPS rendering with zero edge crossings, nodes ordered by `(module, degree desc)` so hub headers and coupled clusters stand out, red-bordered mutual-cycle detection, hover crosshairs + tooltip, pan/zoom/Fit/Reset, click-to-inspect cells/nodes, and double-click-to-drill-down.
