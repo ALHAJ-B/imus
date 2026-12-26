@@ -1188,7 +1188,8 @@ function rebuildMatrixCells() {
 function fitMatrixView() {
   const ms = app.matrixState;
   if (!ms || !matrixCanvas) return;
-  const rect = matrixCanvas.getBoundingClientRect();
+  const pane = matrixCanvas.parentElement || matrixCanvas;
+  const rect = pane.getBoundingClientRect();
   const availW = Math.max(rect.width - ms.labelW - 24, 120);
   const availH = Math.max(rect.height - ms.labelH - 24, 120);
   const n = Math.max(ms.nodes.length, 1);
@@ -1202,10 +1203,12 @@ function fitMatrixView() {
 function drawMatrixCanvas() {
   const ms = app.matrixState;
   if (!ms || !matrixCanvas) return;
-  const rect = matrixCanvas.getBoundingClientRect();
+  const pane = matrixCanvas.parentElement || matrixCanvas;
+  const rect = pane.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.floor(rect.width));
   const h = Math.max(1, Math.floor(rect.height));
+  if (w < 10 || h < 10) return;
   if (matrixCanvas.width !== Math.floor(w * dpr) || matrixCanvas.height !== Math.floor(h * dpr)) {
     matrixCanvas.width = Math.floor(w * dpr);
     matrixCanvas.height = Math.floor(h * dpr);
@@ -1436,6 +1439,11 @@ function renderMatrixView(groups, nodes, validEdges, wasAuto) {
   };
   rebuildMatrixCells();
   fitMatrixView();
+  requestAnimationFrame(() => {
+    if (app.activeRepresentation === "matrix" && app.matrixState) {
+      fitMatrixView();
+    }
+  });
 
   const density = nodes.length ? (validEdges.length / nodes.length).toFixed(1) : "0.0";
   const reason = wasAuto ? "auto: high density" : "manual";
