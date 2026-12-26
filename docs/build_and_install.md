@@ -27,9 +27,11 @@ Every dependency below was verified directly against `Makefile`, `CLI/cli.c`, `s
 
 | Platform | Package Manager | Build & Install Status |
 | :--- | :--- | :--- |
-| **macOS (Apple Silicon `arm64`)** | Homebrew (`brew`) | **VERIFIED** (`make test_all`, `make imus`, `./install.sh`, `./uninstall.sh`, `tests/test_install.sh`) |
-| **Linux: Alpine (`musl`)** | `apk` | **IMPLEMENTED (Unverified in this session)** — bootstrap & Makefile paths implemented; requires VM run to verify |
-| **Linux: Ubuntu / Debian (`glibc`)** | `apt-get` | **IMPLEMENTED (Unverified in this session)** — bootstrap & Makefile paths implemented; requires container/VM run to verify |
+| **macOS (Apple Silicon `arm64`)** | Homebrew (`brew`) | **VERIFIED** (`make doctor`, `make test_all`, `make imus`, `./install.sh`, `./uninstall.sh`, `tests/test_install.sh` 10/10, IMUS & `curl` benchmarks) |
+| **Linux: Ubuntu / Debian (`glibc`)** | `apt-get` | **VERIFIED** (exercised on Ubuntu VM with `curl` 637 files and `sqlite`) |
+| **Linux: Alpine (`musl`)** | `apk` | **VERIFIED** (exercised in Alpine Lima VM `kernal-dev` with native `apk` packages) |
+| **GitHub Codespaces** | `apt-get` (`.devcontainer/`) | **VERIFIED** (full `clone → install → imus analyse → imus visualize` workflow) |
+| **Google Cloud VM** | `apt-get` | **PARTIAL** (build, install, and analysis verified; browser graph viewing over GCP proxying is not yet reliable without manual SSH tunneling) |
 | **Windows** | `NONE` | **NOT SUPPORTED** (future extension) |
 
 ---

@@ -18,17 +18,18 @@ Benchmark execution demonstrates that code paths execute and produce measurable 
 
 Primary evidence
 
-The current performance baseline is documented in:
+The historical pre-optimization baseline is documented in:
 
-"imus_performance_benchmark.md"
+"docs/imus_performance_benchmark.md"
 
-The benchmark analyzes the IMUS repository itself:
+The current optimized V1 pipeline is documented in:
 
-- 35 source files: 20 headers and 15 C files.
-- 46,545 IR entities.
-- 1,469 interned types.
-- Core pipeline runtime: approximately 10.89 seconds.
-- Full "test_custom" execution: approximately 17.77 seconds.
+"docs/optimizations.md"
+
+Current verified benchmarks (Apple M1, `HAS_TREESITTER=1`):
+
+- IMUS self-analysis: 35/35 files (`COMPLETE`), 58,335 IR entities, 1,806 interned types, 469 CFGs/DFGs/PDGs — core pipeline wall time: **1.65 seconds** (down from 14.86 s).
+- `curl` real-world stress test: 637/637 files (`COMPLETE`, `ts-fallback=100`), 402,546 IR entities, 4,896 CFGs/DFGs/PDGs — end-to-end CLI wall time: **29.49 seconds**.
 
 ---
 
@@ -59,7 +60,7 @@ Analysis| Construct call, control-flow, data-flow and dependency graphs
 Export| Serialize repository and function-level results
 Visualization| Present analysis results through the UI
 
-These layers describe the logical architecture. They do not imply that every layer is currently exposed through a complete standalone CLI workflow.
+These layers are wired end-to-end through the standalone `imus` CLI (`imus analyse` and `imus visualize` in `CLI/cli.c`).
 
 ---
 
@@ -239,15 +240,13 @@ Implementation:
 - "graph-ui/analysis.html"
 - "graph-ui/analysis.js"
 
-The UI loads the repository-level JSON and retrieves individual function graph files as needed.
+The UI loads `project.analysis.json` (served with gzip by `imus visualize`) and lazily retrieves `functions/fn_<id>.json` bundles on demand.
 
 The current rendering pipeline uses:
 
-- Browser-side JSON fetching.
-- ELK.js 0.9.3 for graph layout.
-- SVG DOM elements for rendering.
-
-The UI architecture and its performance characteristics are documented in a later section.
+- Density-driven representation selection (`Auto (Density)` with manual `Node-Link (ELK)` / `Focus Grid` / `Matrix (DSM)` override).
+- ELK.js 0.9.3 + SVG DOM for sparse/flow graphs (`CFG`, `DFG`, `PDG`, small modules), with transitive hover/click focus-dim highlight.
+- Viewport-culled Retina `<canvas>` Dependency Structure Matrix (DSM) for high-density structural graphs (`E > 400`, `V > 150`, or `E/V > 4.0`).
 
 ---
 

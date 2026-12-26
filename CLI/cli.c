@@ -718,6 +718,11 @@ int run_analysis_pipeline(CLIConfig *configuration) {
     return 1;
   }
 
+  if (configuration->include_patterns != NULL && configuration->include_patterns[0] != '\0' &&
+      !configuration->quiet) {
+    fprintf(stderr, "Warning: --include is not yet implemented and will be ignored.\n");
+  }
+
   /* Assemble excluded directory list */
   CliStrList excl_list = {0};
   size_t base_excl = sizeof(kDefaultExcludedDirs) / sizeof(kDefaultExcludedDirs[0]);

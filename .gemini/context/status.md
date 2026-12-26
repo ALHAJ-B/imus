@@ -93,8 +93,8 @@ Symbols navigator| IMPLEMENTED| 2,215 symbols observed.
 Label modes| IMPLEMENTED| Summary / Source / Path.
 Edge filtering| IMPLEMENTED| Available.
 Inspector sidebar| IMPLEMENTED| Available.
-Large graph rendering performance| PARTIAL| Significant main-thread and SVG bottlenecks.
-Bounded function cache| NOT IMPLEMENTED| Unbounded cache observed in benchmark.
+Large graph rendering performance| IMPLEMENTED| Density-driven auto-switching: ELK Layered for sparse/flow graphs, Focus Grid with on-demand edges, and 60 FPS viewport-culled `<canvas>` Dependency Matrix (DSM) for high-density graphs (`E > 400`, `V > 150`, or `E/V > 4.0`).
+Bounded function cache| NOT IMPLEMENTED| Unbounded `app.functionCache` in `graph-ui/analysis.js`.
 Web worker layout| NOT IMPLEMENTED| Proposed investigation, not yet verified in source.
 
 8. CLI and Build Integration
