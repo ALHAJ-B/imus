@@ -1,9 +1,17 @@
 const svgNs = "http://www.w3.org/2000/svg";
 const canvas = document.getElementById("canvas");
+const canvasPane = document.getElementById("canvas-pane");
 const matrixCanvas = document.getElementById("matrix-canvas");
 const matrixTooltip = document.getElementById("matrix-tooltip");
 const viewport = document.getElementById("viewport");
-const inspector = document.getElementById("inspector");
+const workspace = document.getElementById("workspace");
+const inspector = document.getElementById("inspector-body");
+const toggleNavBtn = document.getElementById("toggle-nav-btn");
+const toggleInspectorBtn = document.getElementById("toggle-inspector-btn");
+const collapseNavBtn = document.getElementById("collapse-nav-btn");
+const collapseInspectorBtn = document.getElementById("collapse-inspector-btn");
+const edgeOpenNav = document.getElementById("edge-open-nav");
+const edgeOpenInspector = document.getElementById("edge-open-inspector");
 const statusEl = document.getElementById("status");
 const emptyEl = document.getElementById("empty");
 const pageTitle = document.getElementById("page-title");
@@ -1942,8 +1950,47 @@ function resolveCalleeSymbolFromNode(rawNode) {
   return null;
 }
 
+function markInspectorUpdated() {
+  if (workspace?.classList.contains("inspector-collapsed")) {
+    toggleInspectorBtn?.classList.add("has-selection");
+    edgeOpenInspector?.classList.add("has-selection");
+  }
+}
+
+function setNavCollapsed(collapsed) {
+  if (!workspace) return;
+  workspace.classList.toggle("nav-collapsed", collapsed);
+  if (toggleNavBtn) {
+    toggleNavBtn.classList.toggle("active", !collapsed);
+    toggleNavBtn.setAttribute("aria-expanded", String(!collapsed));
+  }
+  syncCanvasAfterLayoutChange();
+}
+
+function setInspectorCollapsed(collapsed) {
+  if (!workspace) return;
+  workspace.classList.toggle("inspector-collapsed", collapsed);
+  if (toggleInspectorBtn) {
+    toggleInspectorBtn.classList.toggle("active", !collapsed);
+    toggleInspectorBtn.setAttribute("aria-expanded", String(!collapsed));
+    if (!collapsed) toggleInspectorBtn.classList.remove("has-selection");
+  }
+  if (!collapsed) edgeOpenInspector?.classList.remove("has-selection");
+  syncCanvasAfterLayoutChange();
+}
+
+function syncCanvasAfterLayoutChange() {
+  requestAnimationFrame(() => {
+    if (!app.renderedGraph?.rawNodes?.length) return;
+    if (app.activeRepresentation === "matrix") {
+      drawMatrixCanvas();
+    }
+  });
+}
+
 function inspectEdge(edge) {
   inspector.replaceChildren();
+  markInspectorUpdated();
   const h2 = document.createElement("h2");
   h2.textContent = `${edge.kind} Edge`;
   inspector.appendChild(h2);
@@ -1986,6 +2033,7 @@ function inspectGraphItem(item, focus = false) {
   if (focus) centerOnNode(item.id);
 
   inspector.replaceChildren();
+  markInspectorUpdated();
   const h2 = document.createElement("h2");
   h2.textContent = item.title;
   inspector.appendChild(h2);
@@ -2350,6 +2398,7 @@ function renderNavigator() {
 
 function inspectLegacySymbol(symbol) {
   inspector.replaceChildren();
+  markInspectorUpdated();
   const h2 = document.createElement("h2");
   h2.textContent = symbol.name || `Symbol #${symbol.id}`;
   inspector.appendChild(h2);
@@ -2631,14 +2680,42 @@ backButton.addEventListener("click", () => {
 });
 
 window.addEventListener("keydown", ev => {
+  const tag = document.activeElement?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   if (ev.altKey && ev.key === "ArrowLeft" && app.history.length > 0) {
     ev.preventDefault();
     const prev = app.history.pop();
     if (prev) navigateTo(prev.view, false, prev);
   } else if (ev.key === "Escape" && app.pinnedNodeId != null) {
     clearPinnedFocus();
+  } else if (!typing && !ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === "[") {
+    ev.preventDefault();
+    setNavCollapsed(!workspace.classList.contains("nav-collapsed"));
+  } else if (!typing && !ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === "]") {
+    ev.preventDefault();
+    setInspectorCollapsed(!workspace.classList.contains("inspector-collapsed"));
   }
 });
+
+toggleNavBtn?.addEventListener("click", () => {
+  setNavCollapsed(!workspace.classList.contains("nav-collapsed"));
+});
+collapseNavBtn?.addEventListener("click", () => setNavCollapsed(true));
+edgeOpenNav?.addEventListener("click", () => setNavCollapsed(false));
+
+toggleInspectorBtn?.addEventListener("click", () => {
+  setInspectorCollapsed(!workspace.classList.contains("inspector-collapsed"));
+});
+collapseInspectorBtn?.addEventListener("click", () => setInspectorCollapsed(true));
+edgeOpenInspector?.addEventListener("click", () => setInspectorCollapsed(false));
+
+if (typeof ResizeObserver !== "undefined" && canvasPane) {
+  new ResizeObserver(() => {
+    if (app.activeRepresentation === "matrix" && app.matrixState) {
+      drawMatrixCanvas();
+    }
+  }).observe(canvasPane);
+}
 
 graphSelect.addEventListener("change", () => {
   navigateTo({ level: app.view.level, scopeId: app.view.scopeId, graphKind: graphSelect.value }, false);

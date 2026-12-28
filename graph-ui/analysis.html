@@ -36,13 +36,13 @@
     button, input, select { font: inherit; }
 
     /* Top Header & Controls */
-    .topbar { min-height: 52px; padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
-    .brand-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    h1 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
-    .level-pill { padding: 3px 8px; border-radius: 999px; background: var(--blue-soft); color: var(--blue); border: 1px solid #bfdbfe; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
-    .toolbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .toolbar label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; font-weight: 500; }
-    select, .toolbar button, .file-label { height: 29px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--panel); cursor: pointer; font-size: 11px; }
+    .topbar { min-height: 42px; padding: 5px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    .brand-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    h1 { margin: 0; font-size: 13px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+    .level-pill { padding: 2px 7px; border-radius: 999px; background: var(--blue-soft); color: var(--blue); border: 1px solid #bfdbfe; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+    .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .toolbar label { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 10px; font-weight: 500; }
+    select, .toolbar button, .file-label { height: 27px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--panel); cursor: pointer; font-size: 11px; }
     .toolbar button:hover:not(:disabled), .file-label:hover { border-color: #93c5fd; background: var(--blue-soft); }
     .toolbar button:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
     .file-label { display: inline-flex; align-items: center; font-weight: 500; }
@@ -51,9 +51,15 @@
     .hidden-input { display: none; }
 
     /* Breadcrumb Navigation Bar */
-    .nav-bar { min-height: 36px; padding: 4px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border); background: #fcfdff; }
-    .nav-left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-x: auto; }
-    #back-button { height: 25px; padding: 0 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; font-size: 11px; font-weight: 500; white-space: nowrap; }
+    .nav-bar { min-height: 30px; padding: 3px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--border); background: #fcfdff; }
+    .nav-left { display: flex; align-items: center; gap: 7px; min-width: 0; overflow-x: auto; }
+    .nav-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .panel-toggle { height: 24px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; font-size: 11px; font-weight: 500; white-space: nowrap; position: relative; }
+    .panel-toggle:hover { border-color: #93c5fd; background: var(--blue-soft); }
+    .panel-toggle.active { background: var(--blue-soft); border-color: #93c5fd; color: #1d4ed8; font-weight: 600; }
+    .panel-toggle .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--blue); display: none; }
+    .panel-toggle.has-selection:not(.active) .dot { display: inline-block; }
+    #back-button { height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; font-size: 11px; font-weight: 500; white-space: nowrap; }
     #back-button:hover:not(:disabled) { border-color: #93c5fd; background: var(--blue-soft); }
     #back-button:disabled { opacity: 0.45; cursor: not-allowed; }
     #breadcrumbs { display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
@@ -66,14 +72,21 @@
     .cap-badge.ok { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
     .cap-badge.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
 
-    /* 3-Column Workspace */
-    #workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 280px minmax(0, 1fr) 340px; }
+    /* 3-Column Collapsible Workspace (sidebars minimized by default) */
+    #workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 270px minmax(0, 1fr) 330px; }
+    #workspace.nav-collapsed { grid-template-columns: 0px minmax(0, 1fr) 330px; }
+    #workspace.inspector-collapsed { grid-template-columns: 270px minmax(0, 1fr) 0px; }
+    #workspace.nav-collapsed.inspector-collapsed { grid-template-columns: 0px minmax(0, 1fr) 0px; }
+    #workspace.nav-collapsed #navigator { display: none; }
+    #workspace.inspector-collapsed #inspector { display: none; }
 
     /* Left Navigator Sidebar */
     #navigator { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); background: var(--panel); }
-    .nav-tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--border); background: var(--panel-alt); }
-    .nav-tab { height: 33px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; }
+    .nav-tabs { display: grid; grid-template-columns: 1fr 1fr 30px; border-bottom: 1px solid var(--border); background: var(--panel-alt); }
+    .nav-tab { height: 32px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; }
     .nav-tab.active { background: var(--panel); color: var(--blue); border-bottom-color: var(--blue); }
+    .sidebar-min-btn { height: 32px; width: 30px; border: 0; border-left: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+    .sidebar-min-btn:hover { background: var(--blue-soft); color: var(--blue); }
     .nav-controls { padding: 8px; display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--border); }
     .nav-search { width: 100%; height: 27px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 11px; }
     .scope-toggle-row { display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--muted); }
@@ -92,6 +105,15 @@
 
     /* Center SVG Graph Canvas */
     #canvas-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(#dbe3ee .85px, transparent .85px); background-size: 20px 20px; }
+
+    /* Edge Peek Tabs (shown only when corresponding sidebar is minimized) */
+    .edge-tab { position: absolute; top: 50%; transform: translateY(-50%); z-index: 4; width: 20px; height: 48px; padding: 0; display: none; align-items: center; justify-content: center; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.94); color: var(--muted); font-size: 14px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }
+    .edge-tab:hover { background: var(--blue-soft); border-color: #93c5fd; color: var(--blue); }
+    .edge-tab-left { left: 0; border-left: 0; border-radius: 0 7px 7px 0; }
+    .edge-tab-right { right: 0; border-right: 0; border-radius: 7px 0 0 7px; }
+    .edge-tab-right.has-selection::after { content: ""; position: absolute; top: 6px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); }
+    #workspace.nav-collapsed .edge-tab-left { display: inline-flex; }
+    #workspace.inspector-collapsed .edge-tab-right { display: inline-flex; }
     #canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
     #canvas.dragging { cursor: grabbing; }
     #matrix-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; background: #ffffff; cursor: crosshair; touch-action: none; user-select: none; }
@@ -187,8 +209,11 @@
     .node.control .node-kind { fill: #6d28d9; }
 
     /* Right Details & Drill-Down Inspector */
-    #inspector { min-width: 0; min-height: 0; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel); }
-    #inspector h2 { margin: 0 0 6px; font-size: 14px; overflow-wrap: anywhere; }
+    #inspector { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-left: 1px solid var(--border); background: var(--panel); }
+    .inspector-header { height: 32px; padding: 0 0 0 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); background: var(--panel-alt); flex-shrink: 0; }
+    .inspector-header span { color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }
+    #inspector-body { flex: 1; min-height: 0; padding: 14px 16px; overflow-y: auto; }
+    #inspector-body h2 { margin: 0 0 6px; font-size: 14px; overflow-wrap: anywhere; }
     .muted { color: var(--muted); }
     .action-bar { display: grid; gap: 6px; margin: 10px 0 14px; }
     .action-btn { padding: 7px 10px; border: 1px solid #93c5fd; border-radius: 6px; background: var(--blue-soft); color: #1d4ed8; font-size: 11px; font-weight: 600; cursor: pointer; text-align: left; }
@@ -207,13 +232,16 @@
 
     @media (max-width: 1024px) {
       #workspace { grid-template-columns: 230px minmax(0, 1fr) 290px; }
+      #workspace.nav-collapsed { grid-template-columns: 0px minmax(0, 1fr) 290px; }
+      #workspace.inspector-collapsed { grid-template-columns: 230px minmax(0, 1fr) 0px; }
+      #workspace.nav-collapsed.inspector-collapsed { grid-template-columns: 0px minmax(0, 1fr) 0px; }
     }
     @media (max-width: 760px) {
       body { overflow: auto; }
-      #workspace { display: flex; flex-direction: column; min-height: 980px; }
+      #workspace { display: flex; flex-direction: column; min-height: calc(100vh - 80px); }
       #navigator { height: 240px; border-right: 0; border-bottom: 1px solid var(--border); }
-      #canvas-pane { height: 480px; flex: none; }
-      #inspector { min-height: 260px; border-left: 0; border-top: 1px solid var(--border); }
+      #canvas-pane { flex: 1; min-height: 480px; }
+      #inspector { height: 260px; border-left: 0; border-top: 1px solid var(--border); }
     }
   </style>
 </head>
@@ -239,17 +267,22 @@
 
   <nav class="nav-bar" aria-label="Hierarchy navigation">
     <div class="nav-left">
+      <button id="toggle-nav-btn" class="panel-toggle" type="button" aria-expanded="false" aria-controls="navigator" title="Toggle Files & Symbols sidebar ([)">◧ Navigator</button>
       <button id="back-button" type="button" disabled title="Return to previous view (Alt+Left)">← Back</button>
       <div id="breadcrumbs"><span class="muted">Open an analysis folder or JSON bundle to begin exploring.</span></div>
     </div>
-    <div id="capability-badges"></div>
+    <div class="nav-right">
+      <div id="capability-badges"></div>
+      <button id="toggle-inspector-btn" class="panel-toggle" type="button" aria-expanded="false" aria-controls="inspector" title="Toggle Details inspector (])"><span class="dot" aria-hidden="true"></span>Details ◨</button>
+    </div>
   </nav>
 
-  <main id="workspace">
+  <main id="workspace" class="nav-collapsed inspector-collapsed">
     <aside id="navigator" aria-label="Repository and symbol navigator">
       <div class="nav-tabs" role="tablist">
         <button id="tab-files" class="nav-tab active" type="button" role="tab" aria-selected="true">Files &amp; Modules</button>
         <button id="tab-symbols" class="nav-tab" type="button" role="tab" aria-selected="false">Symbols</button>
+        <button id="collapse-nav-btn" class="sidebar-min-btn" type="button" title="Minimize Navigator ([)" aria-label="Minimize Navigator">‹</button>
       </div>
       <div class="nav-controls">
         <input id="nav-search" class="nav-search" type="search" placeholder="Filter files, modules, or symbols…" aria-label="Filter navigator">
@@ -264,6 +297,8 @@
     </aside>
 
     <section id="canvas-pane" aria-label="Interactive graph canvas">
+      <button id="edge-open-nav" class="edge-tab edge-tab-left" type="button" title="Expand Navigator ([)" aria-label="Expand Navigator">›</button>
+      <button id="edge-open-inspector" class="edge-tab edge-tab-right" type="button" title="Expand Details (])" aria-label="Expand Details">‹</button>
       <svg id="canvas" role="img" aria-label="Program analysis graph">
         <defs>
           <marker id="arrow-data" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0066ff"></path></marker>
@@ -287,10 +322,10 @@
           or <b>Open JSON</b> to inspect a standalone project index or function bundle.
         </div>
       </div>
-      <section id="graph-legend" class="graph-legend" aria-label="Graph color and style legend">
-        <button id="legend-toggle" class="legend-toggle" type="button" aria-expanded="true">
+      <section id="graph-legend" class="graph-legend collapsed" aria-label="Graph color and style legend">
+        <button id="legend-toggle" class="legend-toggle" type="button" aria-expanded="false">
           <span>Graph Legend</span>
-          <span id="legend-chevron">▾</span>
+          <span id="legend-chevron">▴</span>
         </button>
         <div class="legend-body">
           <table class="legend-table" aria-label="Arrow color and line styles">
@@ -331,8 +366,14 @@
     </section>
 
     <aside id="inspector" aria-live="polite">
-      <h2>Details</h2>
-      <p class="muted">Select any module, file, symbol, operation node, or edge to inspect metadata and drill across abstraction levels.</p>
+      <div class="inspector-header">
+        <span>Details</span>
+        <button id="collapse-inspector-btn" class="sidebar-min-btn" type="button" title="Minimize Details (])" aria-label="Minimize Details">›</button>
+      </div>
+      <div id="inspector-body">
+        <h2>Details</h2>
+        <p class="muted">Select any module, file, symbol, operation node, or edge to inspect metadata and drill across abstraction levels.</p>
+      </div>
     </aside>
   </main>
 
