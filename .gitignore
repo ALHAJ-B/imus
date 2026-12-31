@@ -71,6 +71,10 @@ logs/
 wandb/
 mlruns/
 
+# Local Agent Context & Skills (untracked while reworking)
+.gemini/context/
+.agents/skills/
+
 # Environment
 .env
 .env.local
