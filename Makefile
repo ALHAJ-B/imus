@@ -287,10 +287,23 @@ test_ingestion: $(TARGET_LIB) $(TU_LIB) $(INGESTION_FRONTEND_OBJS) $(BUILD_DIR)/
 	@echo "Running Multi-file Ingestion & Reconciliation integration test..."
 	@$(BUILD_DIR)/tests/test_ingestion_reconciliation
 
+# Multi-Repository Symbol Resolution Regression Test
+test_multi_repo: $(TARGET_LIB) $(TU_LIB) $(CFG_LIB) $(DFG_LIB) $(EXPORT_LIB) $(INGESTION_FRONTEND_OBJS) $(BUILD_DIR)/analysis/ingestion.o
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) $(INGESTION_FRONTEND_CFLAGS) -Iexperiments/pdg_proto \
+		tests/test_multi_repo_resolution.c \
+		experiments/pdg_proto/pdg.c \
+		$(BUILD_DIR)/analysis/ingestion.o \
+		$(INGESTION_FRONTEND_OBJS) \
+		-L$(BUILD_DIR) -lexport -ldfg -lcfg -lir -ltu $(INGESTION_FRONTEND_LDFLAGS) \
+		-o $(BUILD_DIR)/tests/test_multi_repo_resolution
+	@echo "Running Multi-Repository Symbol Resolution regression tests..."
+	@$(BUILD_DIR)/tests/test_multi_repo_resolution
+
 ifeq ($(HAS_TREESITTER),1)
-test_all: test test_clang test_treesitter test_ingestion
+test_all: test test_clang test_treesitter test_ingestion test_multi_repo
 else
-test_all: test test_clang test_ingestion
+test_all: test test_clang test_ingestion test_multi_repo
 endif
 
 # C-only project integration run against the sibling os_programs repository.

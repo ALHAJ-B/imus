@@ -47,7 +47,8 @@ Component| Status| Notes
 Cross-file reconciliation| IMPLEMENTED| 154 declarations reconciled.
 Interprocedural call resolution| IMPLEMENTED| 1,638 resolved call edges observed.
 Reference resolution| IMPLEMENTED| 13,891 resolved references observed.
-External-reference classification| IMPLEMENTED| Explicit 3-state `ResolutionState` (`RES_UNCHECKED`, `RES_INTERNAL`, `RES_EXTERNAL`) on `IREntity`, stamped in `ir_reconcile.c` and checked in `dfg_resolve_reference()`.
+External-reference classification| IMPLEMENTED| Explicit 4-state `ResolutionState` (`RES_UNCHECKED`, `RES_INTERNAL`, `RES_EXTERNAL`, `RES_AMBIGUOUS`) on `IREntity`, stamped in `ir_reconcile.c`, exported in `analysis_json.c`, and checked in `dfg_resolve_reference()`.
+Repository-scoped resolution| IMPLEMENTED| Per-file `RepoID` stamped from `.git` boundaries during ingestion; 5-tier policy in `ir_reconcile.c`, `analysis_json.c`, `frontend_treesitter.c`, `frontend_clang.c`, and `CLI/cli.c` (verified by `tests/test_multi_repo_resolution.c`).
 Indexed symbol lookup| IMPLEMENTED| `O(1)` FNV-1a `NameSymbolIndex` in `src/ir/ir_reconcile.c` (`4a+4b+4c` dropped `1,839.87 ms -> 8.57 ms`, `214.7x` faster) and `ExportFuncDeclIndex` in `src/export/analysis_json.c`.
 Indexed type lookup| IMPLEMENTED| Per-TU `O(1)` `ClangTypeEntityCache` (`CXCursor` hash table) eliminates linear global IR scans during Clang extraction.
 

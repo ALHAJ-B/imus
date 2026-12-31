@@ -316,6 +316,7 @@ static EntityID ts_find_type_entity(
         return IR_INVALID_ID;
     }
 
+    RepoID src_repo = ir_get_file_repo_id(ir, file_id);
     EntityID unique_match = IR_INVALID_ID;
     size_t matches = 0;
     size_t entity_count = ir_entity_count(ir);
@@ -327,6 +328,11 @@ static EntityID ts_find_type_entity(
         }
         if (entity->source_range.file_id == file_id) {
             return id;
+        }
+        RepoID cand_repo = ir_get_file_repo_id(ir, entity->source_range.file_id);
+        if (src_repo != IR_INVALID_REPO_ID && cand_repo != IR_INVALID_REPO_ID &&
+            src_repo != cand_repo) {
+            continue;
         }
         unique_match = id;
         matches++;

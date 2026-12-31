@@ -17,10 +17,28 @@
 #endif
 
 typedef struct {
-    char** paths;
+    char* path;
+    RepoID repo_id;
+} IngestionFileEntry;
+
+typedef struct {
+    IngestionFileEntry* entries;
     size_t count;
     size_t capacity;
 } IngestionFileList;
+
+static bool dir_has_git_marker(const char* dir_path) {
+    if (dir_path == NULL || dir_path[0] == '\0') {
+        return false;
+    }
+    char git_path[PATH_MAX];
+    int n = snprintf(git_path, sizeof(git_path), "%s/.git", dir_path);
+    if (n < 0 || (size_t)n >= sizeof(git_path)) {
+        return false;
+    }
+    struct stat st;
+    return lstat(git_path, &st) == 0;
+}
 
 static bool is_header_file(const char* filename) {
     if (filename == NULL) {
@@ -47,22 +65,25 @@ static void file_list_destroy(IngestionFileList* list) {
         return;
     }
     for (size_t i = 0; i < list->count; i++) {
-        free(list->paths[i]);
+        free(list->entries[i].path);
     }
-    free(list->paths);
-    list->paths = NULL;
+    free(list->entries);
+    list->entries = NULL;
     list->count = 0;
     list->capacity = 0;
 }
 
-static int file_list_append(IngestionFileList* list, const char* path) {
+static int file_list_append(IngestionFileList* list, const char* path, RepoID repo_id) {
     if (list->count == list->capacity) {
         size_t new_cap = list->capacity == 0 ? 16 : list->capacity * 2;
-        char** grown = (char**)realloc(list->paths, new_cap * sizeof(*grown));
+        IngestionFileEntry* grown = (IngestionFileEntry*)realloc(
+            list->entries,
+            new_cap * sizeof(*grown)
+        );
         if (grown == NULL) {
             return -1;
         }
-        list->paths = grown;
+        list->entries = grown;
         list->capacity = new_cap;
     }
 
@@ -71,13 +92,17 @@ static int file_list_append(IngestionFileList* list, const char* path) {
         return -1;
     }
 
-    list->paths[list->count++] = copy;
+    list->entries[list->count].path = copy;
+    list->entries[list->count].repo_id = repo_id != IR_INVALID_REPO_ID ? repo_id : IR_DEFAULT_REPO_ID;
+    list->count++;
     return 0;
 }
 
-static int compare_ingestion_paths(const void* a, const void* b) {
-    const char* path_a = *(const char* const*)a;
-    const char* path_b = *(const char* const*)b;
+static int compare_ingestion_entries(const void* a, const void* b) {
+    const IngestionFileEntry* entry_a = (const IngestionFileEntry*)a;
+    const IngestionFileEntry* entry_b = (const IngestionFileEntry*)b;
+    const char* path_a = entry_a->path;
+    const char* path_b = entry_b->path;
 
     bool header_a = is_header_file(path_a);
     bool header_b = is_header_file(path_b);
@@ -103,6 +128,8 @@ static bool is_excluded_directory(
 static int collect_project_files(
     const char* dir_path,
     const IRIngestionConfig* config,
+    RepoID current_repo_id,
+    RepoID* next_repo_id,
     IngestionFileList* out_files
 ) {
     DIR* directory = opendir(dir_path);
@@ -167,7 +194,7 @@ static int collect_project_files(
                 return -1;
             }
             if (S_ISREG(target_st.st_mode)) {
-                if (file_list_append(out_files, full_path) != 0) {
+                if (file_list_append(out_files, full_path, current_repo_id) != 0) {
                     closedir(directory);
                     return -1;
                 }
@@ -176,13 +203,18 @@ static int collect_project_files(
         }
 
         if (S_ISDIR(st.st_mode)) {
-            if (!is_excluded_directory(entry->d_name, config) &&
-                collect_project_files(full_path, config, out_files) != 0) {
-                closedir(directory);
-                return -1;
+            if (!is_excluded_directory(entry->d_name, config)) {
+                RepoID child_repo_id = current_repo_id;
+                if (dir_has_git_marker(full_path)) {
+                    child_repo_id = (*next_repo_id)++;
+                }
+                if (collect_project_files(full_path, config, child_repo_id, next_repo_id, out_files) != 0) {
+                    closedir(directory);
+                    return -1;
+                }
             }
         } else if (S_ISREG(st.st_mode) && is_c_or_h_file(entry->d_name)) {
-            if (file_list_append(out_files, full_path) != 0) {
+            if (file_list_append(out_files, full_path, current_repo_id) != 0) {
                 closedir(directory);
                 return -1;
             }
@@ -239,7 +271,8 @@ int ir_ingest_directory_report(
 
     /* Stage 1: Discover all candidate files and order .h headers before .c sources */
     IngestionFileList files = {0};
-    if (collect_project_files(project_root, config, &files) != 0) {
+    RepoID next_repo_id = IR_DEFAULT_REPO_ID + 1;
+    if (collect_project_files(project_root, config, IR_DEFAULT_REPO_ID, &next_repo_id, &files) != 0) {
         if (report != NULL) {
             report->discovered_files = files.count;
             report->failed_files = 1;
@@ -252,7 +285,7 @@ int ir_ingest_directory_report(
     }
 
     if (files.count > 1) {
-        qsort(files.paths, files.count, sizeof(*files.paths), compare_ingestion_paths);
+        qsort(files.entries, files.count, sizeof(*files.entries), compare_ingestion_entries);
     }
 
     /* Prepare TUTable (external if supplied, temporary internal if automatic passes need TU tracking) */
@@ -278,18 +311,23 @@ int ir_ingest_directory_report(
 
     if (config->frontend == FRONTEND_CLANG && files.count > 0) {
         FileID* fids = (FileID*)calloc(files.count, sizeof(FileID));
+        const char** file_paths = (const char**)calloc(files.count, sizeof(const char*));
         ClangBatchFileReport* reports = (ClangBatchFileReport*)calloc(files.count, sizeof(ClangBatchFileReport));
-        if (fids == NULL || reports == NULL) {
+        if (fids == NULL || file_paths == NULL || reports == NULL) {
             free(fids);
+            free(file_paths);
             free(reports);
             tu_table_destroy(owned_tus);
             file_list_destroy(&files);
             return -1;
         }
         for (size_t i = 0; i < files.count; i++) {
-            fids[i] = ir_register_file(ir, files.paths[i]);
+            file_paths[i] = files.entries[i].path;
+            fids[i] = ir_register_file(ir, files.entries[i].path);
             if (fids[i] == IR_INVALID_FILE_ID) {
-                fprintf(stderr, "ingestion: could not register '%s'\n", files.paths[i]);
+                fprintf(stderr, "ingestion: could not register '%s'\n", files.entries[i].path);
+            } else {
+                (void)ir_set_file_repo_id(ir, fids[i], files.entries[i].repo_id);
             }
         }
 
@@ -298,7 +336,7 @@ int ir_ingest_directory_report(
             ir,
             active_tus,
             fids,
-            (const char* const*)files.paths,
+            file_paths,
             files.count,
             config->clang_args,
             config->num_clang_args,
@@ -322,10 +360,10 @@ int ir_ingest_directory_report(
                     fprintf(
                         stderr,
                         "ingestion: Clang failed for '%s'; falling back to Tree-sitter (syntax-only)\n",
-                        files.paths[i]
+                        files.entries[i].path
                     );
                     size_t entities_before = ir_entity_count(ir);
-                    int ts_rc = parse_c_treesitter_file(ir, fids[i], files.paths[i]);
+                    int ts_rc = parse_c_treesitter_file(ir, fids[i], files.entries[i].path);
                     size_t entities_after = ir_entity_count(ir);
                     bool ts_ok = (ts_rc == 0);
                     bool found_ts_tu = false;
@@ -353,7 +391,7 @@ int ir_ingest_directory_report(
                         ts_ok = false;
                     }
                     if (ts_ok && found_ts_tu) {
-                        if (active_tus != NULL && is_c_source_file(files.paths[i])) {
+                        if (active_tus != NULL && is_c_source_file(files.entries[i].path)) {
                             TranslationUnitID tu_id = tu_table_register(
                                 active_tus,
                                 fids[i],
@@ -382,7 +420,7 @@ int ir_ingest_directory_report(
                     fprintf(
                         stderr,
                         "ingestion: incomplete or failed parse for '%s'\n",
-                        files.paths[i]
+                        files.entries[i].path
                     );
                     files_failed++;
                 }
@@ -390,16 +428,18 @@ int ir_ingest_directory_report(
         }
 
         free(reports);
+        free(file_paths);
         free(fids);
     } else {
         for (size_t i = 0; i < files.count; i++) {
-            const char* full_path = files.paths[i];
+            const char* full_path = files.entries[i].path;
             FileID fid = ir_register_file(ir, full_path);
             if (fid == IR_INVALID_FILE_ID) {
                 fprintf(stderr, "ingestion: could not register '%s'\n", full_path);
                 files_failed++;
                 continue;
             }
+            (void)ir_set_file_repo_id(ir, fid, files.entries[i].repo_id);
 
             size_t entities_before = ir_entity_count(ir);
             int parse_res = -1;

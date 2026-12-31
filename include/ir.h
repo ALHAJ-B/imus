@@ -16,9 +16,11 @@ typedef struct IR IR;
 IR* ir_create(void);
 void ir_destroy(IR* ir);
 
-/* File registry (maps FileID <-> file path) */
+/* File registry (maps FileID <-> file path and RepoID) */
 FileID ir_register_file(IR* ir, const char* path);
 const char* ir_get_file_path(const IR* ir, FileID file_id);
+int ir_set_file_repo_id(IR* ir, FileID file_id, RepoID repo_id);
+RepoID ir_get_file_repo_id(const IR* ir, FileID file_id);
 size_t ir_file_count(const IR* ir);
 
 /* Entity management */

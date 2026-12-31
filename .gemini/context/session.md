@@ -142,9 +142,35 @@ Update this section at the end of each session.
 
 Current task
 
-**IMUS `v1.0.0` Released on `main` (`e44c46c`, tag `v1.0.0`; `curl` benchmark docs at `79383c0`).** All V1 core pipeline optimizations, standalone CLI, density-driven Graph UI (including 60 FPS `<canvas>` Dependency Structure Matrix), build/install system, repository cleanup, and cross-platform verification (macOS `arm64`, Alpine Linux `3.23.4 / aarch64 / musl`, Ubuntu, Codespaces) are complete and merged to `main`.
+**Post-V1 (`v1.1-foundation` branch) — Cross-Repository Symbol Resolution & Ingestion Isolation.** Implemented and verified the 5-tier repository-aware symbol resolution policy, `RepoID` file tagging, `RES_AMBIGUOUS` state, TU-scoped `UNRESOLVED_CALL` export lookup, and 6-scenario multi-repository regression test suite.
 
-Progress
+Latest Session Progress (2026-12-31, branch `v1.1-foundation`, uncommitted)
+
+- VERIFIED (`IMPLEMENTED`): Cross-repository symbol resolution & ingestion isolation:
+  - Added `RepoID` (`IR_DEFAULT_REPO_ID = 1`, `ir_set_file_repo_id`, `ir_get_file_repo_id`) and 4th `ResolutionState` (`RES_AMBIGUOUS`) in `include/ir_base.h`, `include/ir.h`, `src/ir/ir.c`.
+  - Updated `src/analysis/ingestion.c` to detect nested `.git` boundaries and stamp distinct `RepoID`s per repository; updated `CLI/cli.c` (`cli_collect_include_dirs_ex`) to avoid auto-pooling sibling repos' `-I`/`-idirafter` paths when analyzing a multi-repo parent workspace.
+  - Enforced the 5-tier resolution hierarchy in `src/ir/ir_reconcile.c` (`ir_reconcile_symbols_ex`, `resolve_callee_definition`, `resolve_reference_in_ir`): same-TU → same-TU decl → same-repo external (rejecting frontend `IR_LINKAGE_UNKNOWN`) → include-visible cross-repo (`RepoVisibilityMap` from `FileIncludeTable`) → `RES_AMBIGUOUS` / `RES_EXTERNAL` without arbitrary binding.
+  - Scoped `ts_find_type_entity()` (`src/analysis/frontend_treesitter.c`) and `clang_find_type_entity()` (`src/analysis/frontend_clang.c`) to same `RepoID`; updated `dfg_resolve_reference()` (`src/dfg/dfg.c`) for `RES_AMBIGUOUS`.
+  - Scoped `find_matching_unresolved_decl_indexed()` in `src/export/analysis_json.c` strictly to Tier 2 (caller's file or `TUTable`), eliminating cross-repo phantom `UNRESOLVED_CALL` arrows, and exported `"AMBIGUOUS"` status/certainty.
+  - Added `tests/test_multi_repo_resolution.c` (`make test_multi_repo`, wired into `make test_all`): 6 tests covering 3-repo collisions, bundled libc shim isolation (IR + JSON), legitimate cross-repo `#include` dependency, `static`/`IR_LINKAGE_UNKNOWN` rejection, multiple decls & `RES_AMBIGUOUS`, and Tree-sitter cross-repo type isolation.
+- Tests executed (2026-12-31):
+  - `make test_multi_repo` — PASSED (6/6, 0 warnings).
+  - `make test_all` — PASSED (all unit + Clang + Tree-sitter + multi-file ingestion + multi-repo resolution tests, 0 warnings).
+  - `make imus` — PASSED (0 warnings).
+
+Previous Session Progress (2026-12-28, branch `v1.1-foundation`, commit `f2f2215` — local only, not pushed)
+
+- PARTIAL (`node --check` VERIFIED; live browser rendering NOT YET VERIFIED): Reworked `graph-ui/analysis.html` and `graph-ui/analysis.js` for a full-screen-first graph layout:
+  - `#workspace` defaults to `.nav-collapsed.inspector-collapsed` (`grid-template-columns: 0px minmax(0, 1fr) 0px`) and `#graph-legend` defaults to `.collapsed`.
+  - Slimmed `.topbar` (`42px`) and `.nav-bar` (`30px`) heights.
+  - Added nav-bar toggle buttons (`◧ Navigator`, `Details ◨`), subtle edge peek tabs (`›` / `‹`) on `#canvas-pane`, inline sidebar minimize buttons (`‹` / `›`, with inspector content moved into `#inspector-body`), and `[` / `]` keyboard shortcuts.
+  - Added a blue selection indicator dot on the minimized Details button/edge tab when a node or edge is inspected, without auto-expanding the sidebar.
+  - Added `ResizeObserver` on `#canvas-pane` to redraw the `<canvas>` DSM crisply on sidebar toggle.
+- Tests executed (2026-12-28):
+  - `node --check graph-ui/analysis.js` — PASSED (0 errors).
+  - Live browser visual/interactive verification via `imus visualize` — NOT EXECUTED (`UNKNOWN`).
+
+V1 Baseline Progress (merged to `main` at `v1.0.0`)
 
 - VERIFIED (`IMPLEMENTED`): Standalone CLI (`build/imus` via `make imus`) supporting `analyse`/`analysis` (full L3 pipeline -> `.imus/`) and `visualize` (dual-root HTTP server + browser launch), plus updated `test_cli`.
 - VERIFIED (`IMPLEMENTED`): `graph-ui` high-contrast edge color palette (`analysis.html`) and directional upstream+downstream transitive focus/dim highlight with hover preview and click-to-pin (`analysis.js`).
@@ -240,4 +266,6 @@ Remaining Post-V1 Work & Known Limitations
 
 Next action
 
-Choose the first post-V1 (V1.1 / V2) milestone: e.g., Phase 7 PDG optimization on large functions, per-TU `compile_commands.json` isolation, bounded UI `functionCache` + local ELK.js bundling for offline use, or beginning the next architectural phase.
+1. Commit (and optionally push) the cross-repository symbol resolution changes on `v1.1-foundation`, and re-test on the multi-repo Codespace workspace (`imus` + `sqlite` + `redis`) to confirm 0 phantom cross-repo arrows in the live export.
+2. Visually verify the minimized-sidebar Graph UI (`v1.1-foundation`, commit `f2f2215`) in a live browser via `imus visualize`.
+3. Choose the next `v1.1` milestone (e.g., Phase 7 PDG optimization on large functions, per-TU `compile_commands.json` isolation, bounded UI `functionCache` + local ELK.js bundling for offline use).

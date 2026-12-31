@@ -173,6 +173,129 @@ static int name_index_build(NameSymbolIndex* idx, const IR* ir, unsigned mask) {
     return 0;
 }
 
+/*
+ * Cross-repository visibility map derived from resolved syntactic #include edges.
+ * A repository `src_repo` may resolve external symbols in `dst_repo` (Tier 4)
+ * only when at least one resolved #include from `src_repo` targets `dst_repo`.
+ */
+typedef struct {
+    RepoID src_repo;
+    RepoID dst_repo;
+} RepoDepPair;
+
+typedef struct {
+    RepoDepPair* pairs;
+    size_t count;
+    size_t cap;
+} RepoVisibilityMap;
+
+static void repo_visibility_destroy(RepoVisibilityMap* map) {
+    if (map == NULL) {
+        return;
+    }
+    free(map->pairs);
+    map->pairs = NULL;
+    map->count = 0;
+    map->cap = 0;
+}
+
+static bool repo_visibility_contains(
+    const RepoVisibilityMap* map,
+    RepoID src_repo,
+    RepoID dst_repo
+) {
+    if (map == NULL || src_repo == IR_INVALID_REPO_ID || dst_repo == IR_INVALID_REPO_ID) {
+        return false;
+    }
+    for (size_t i = 0; i < map->count; i++) {
+        if (map->pairs[i].src_repo == src_repo && map->pairs[i].dst_repo == dst_repo) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int repo_visibility_add(RepoVisibilityMap* map, RepoID src_repo, RepoID dst_repo) {
+    if (map == NULL || src_repo == IR_INVALID_REPO_ID || dst_repo == IR_INVALID_REPO_ID ||
+        src_repo == dst_repo) {
+        return 0;
+    }
+    if (repo_visibility_contains(map, src_repo, dst_repo)) {
+        return 0;
+    }
+    if (map->count == map->cap) {
+        size_t ncap = (map->cap == 0) ? 8 : (map->cap * 2);
+        RepoDepPair* grown = (RepoDepPair*)realloc(map->pairs, ncap * sizeof(*grown));
+        if (grown == NULL) {
+            return -1;
+        }
+        map->pairs = grown;
+        map->cap = ncap;
+    }
+    map->pairs[map->count++] = (RepoDepPair){
+        .src_repo = src_repo,
+        .dst_repo = dst_repo
+    };
+    return 0;
+}
+
+static int repo_visibility_build(RepoVisibilityMap* map, const IR* ir) {
+    map->pairs = NULL;
+    map->count = 0;
+    map->cap = 0;
+    if (ir == NULL) {
+        return 0;
+    }
+    const FileIncludeTable* inc_table = ir_get_include_table_const(ir);
+    if (inc_table == NULL) {
+        return 0;
+    }
+    size_t inc_count = file_include_table_count(inc_table);
+    for (size_t i = 1; i <= inc_count; i++) {
+        const FileIncludeEntry* entry = file_include_table_get(inc_table, (IncludeID)i);
+        if (entry == NULL || entry->resolution != IR_INCLUDE_RES_RESOLVED ||
+            entry->source_file_id == IR_INVALID_FILE_ID ||
+            entry->target_file_id == IR_INVALID_FILE_ID) {
+            continue;
+        }
+        RepoID sr = ir_get_file_repo_id(ir, entry->source_file_id);
+        RepoID dr = ir_get_file_repo_id(ir, entry->target_file_id);
+        if (sr != IR_INVALID_REPO_ID && dr != IR_INVALID_REPO_ID && sr != dr) {
+            if (repo_visibility_add(map, sr, dr) != 0) {
+                repo_visibility_destroy(map);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/*
+ * Classify repository relationship between `src` and `dst`:
+ *   1 = same repository (or unregistered legacy FileIDs)  [Tier 3]
+ *   2 = explicitly visible cross-repository dependency    [Tier 4]
+ *   0 = unrelated repositories (not visible)
+ */
+static int classify_repo_visibility(
+    const IR* ir,
+    const RepoVisibilityMap* vis,
+    const IREntity* src,
+    const IREntity* dst
+) {
+    if (ir == NULL || src == NULL || dst == NULL) {
+        return 0;
+    }
+    RepoID sr = ir_get_file_repo_id(ir, src->source_range.file_id);
+    RepoID dr = ir_get_file_repo_id(ir, dst->source_range.file_id);
+    if (sr == IR_INVALID_REPO_ID || dr == IR_INVALID_REPO_ID) {
+        return 1; /* Legacy manually constructed IR entities without registered files */
+    }
+    if (sr == dr) {
+        return 1;
+    }
+    return repo_visibility_contains(vis, sr, dr) ? 2 : 0;
+}
+
 IRReconcileConfig ir_reconcile_default_config(void) {
     IRReconcileConfig cfg = {
         .strict_linkage = true,
@@ -394,8 +517,16 @@ int ir_reconcile_symbols_ex(
     }
 
     /*
-     * Pass 2: Reconcile declarations to definitions respecting linkage, TU boundaries, and types.
+     * Pass 2: Reconcile declarations to definitions respecting linkage, TU boundaries,
+     * repository boundaries (Tier 3 same-repo before Tier 4 include-visible cross-repo),
+     * and canonical C types.
      */
+    RepoVisibilityMap repo_vis = {0};
+    if (repo_visibility_build(&repo_vis, ir) != 0) {
+        name_index_destroy(&def_index);
+        return -1;
+    }
+
     for (size_t i = 1; i <= count; i++) {
         IREntity* decl = ir_get_entity(ir, (EntityID)i);
         if (!is_reconcilable_declaration(decl)) {
@@ -409,8 +540,10 @@ int ir_reconcile_symbols_ex(
             continue;
         }
 
-        EntityID matched_def_id = IR_INVALID_ID;
-        size_t match_count = 0;
+        EntityID same_repo_def = IR_INVALID_ID;
+        size_t same_repo_matches = 0;
+        EntityID cross_repo_def = IR_INVALID_ID;
+        size_t cross_repo_matches = 0;
 
         const NameBucket* bucket = name_index_find(&def_index, decl->name);
         if (bucket != NULL) {
@@ -451,23 +584,43 @@ int ir_reconcile_symbols_ex(
                     continue;
                 }
 
-                if (matched_def_id != candidate->id) {
-                    matched_def_id = candidate->id;
-                    match_count++;
+                int repo_tier = same_tu ? 1 : classify_repo_visibility(ir, &repo_vis, decl, candidate);
+                if (repo_tier == 1) {
+                    if (same_repo_def != candidate->id) {
+                        same_repo_def = candidate->id;
+                        same_repo_matches++;
+                    }
+                } else if (repo_tier == 2) {
+                    if (cross_repo_def != candidate->id) {
+                        cross_repo_def = candidate->id;
+                        cross_repo_matches++;
+                    }
                 }
             }
         }
 
-        /* Only bind when there is a single unambiguous definition */
-        if (match_count == 1 && matched_def_id != IR_INVALID_ID) {
-            decl->definition_id = matched_def_id;
+        /* Tier 3 (same-repo) takes precedence over Tier 4 (include-visible cross-repo) */
+        if (same_repo_matches == 1 && same_repo_def != IR_INVALID_ID) {
+            decl->definition_id = same_repo_def;
             decl->resolution_state = RES_INTERNAL;
             reconciled_count++;
+        } else if (same_repo_matches > 1) {
+            decl->definition_id = IR_INVALID_ID;
+            decl->resolution_state = RES_AMBIGUOUS;
+        } else if (cross_repo_matches == 1 && cross_repo_def != IR_INVALID_ID) {
+            decl->definition_id = cross_repo_def;
+            decl->resolution_state = RES_INTERNAL;
+            reconciled_count++;
+        } else if (cross_repo_matches > 1) {
+            decl->definition_id = IR_INVALID_ID;
+            decl->resolution_state = RES_AMBIGUOUS;
         } else {
+            decl->definition_id = IR_INVALID_ID;
             decl->resolution_state = RES_EXTERNAL;
         }
     }
 
+    repo_visibility_destroy(&repo_vis);
     name_index_destroy(&def_index);
     return reconciled_count;
 }
@@ -594,17 +747,22 @@ static EdgeID next_available_edge_id(const IR* ir) {
 static EntityID resolve_callee_definition(
     const IR* ir,
     const TUTable* tu_table,
+    const RepoVisibilityMap* repo_vis,
     const NameSymbolIndex* fn_index,
     const IREntity* caller_fn,
-    const IREntity* call_ent
+    const IREntity* call_ent,
+    ResolutionState* out_state
 ) {
+    if (out_state != NULL) {
+        *out_state = RES_EXTERNAL;
+    }
     const NameBucket* bucket = name_index_find(fn_index, call_ent->name);
     if (bucket == NULL) {
         return IR_INVALID_ID;
     }
 
     /*
-     * Priority 1: Same-TU / same-file definition (binds `static` internal functions
+     * Tier 1: Same-TU / same-file definition (binds `static` internal functions
      * and same-TU definitions directly to the caller's translation unit).
      */
     EntityID same_tu_def = IR_INVALID_ID;
@@ -620,20 +778,23 @@ static EntityID resolve_callee_definition(
         }
     }
     if (same_tu_def_matches == 1) {
+        if (out_state != NULL) *out_state = RES_INTERNAL;
         return same_tu_def;
     }
     if (same_tu_def_matches > 1) {
+        if (out_state != NULL) *out_state = RES_AMBIGUOUS;
         return IR_INVALID_ID;
     }
 
     /*
-     * Priority 2: Same-TU / same-file function prototype.
+     * Tier 2: Same-TU / same-file function prototype.
      * If the caller's TU explicitly declares this symbol (including `static` forward
      * declarations or prototypes rejected during reconciliation due to incompatible
      * signatures), that declaration governs visibility in this TU and must not fall
-     * through to global Priority-3 matching.
+     * through to Tier 3/4 matching.
      */
     bool saw_same_tu_decl = false;
+    bool saw_ambiguous_decl = false;
     EntityID same_tu_resolved = IR_INVALID_ID;
     size_t same_tu_resolved_matches = 0;
     for (size_t bi = 0; bi < bucket->count; bi++) {
@@ -643,6 +804,9 @@ static EntityID resolve_callee_definition(
         }
         if (entities_share_tu(tu_table, caller_fn, cand)) {
             saw_same_tu_decl = true;
+            if (cand->resolution_state == RES_AMBIGUOUS) {
+                saw_ambiguous_decl = true;
+            }
             EntityID resolved = resolve_definition(ir, cand);
             if (resolved != IR_INVALID_ID && same_tu_resolved != resolved) {
                 same_tu_resolved = resolved;
@@ -651,16 +815,28 @@ static EntityID resolve_callee_definition(
         }
     }
     if (saw_same_tu_decl) {
-        return same_tu_resolved_matches == 1 ? same_tu_resolved : IR_INVALID_ID;
+        if (same_tu_resolved_matches == 1) {
+            if (out_state != NULL) *out_state = RES_INTERNAL;
+            return same_tu_resolved;
+        }
+        if (out_state != NULL) {
+            *out_state = (same_tu_resolved_matches > 1 || saw_ambiguous_decl)
+                ? RES_AMBIGUOUS
+                : RES_EXTERNAL;
+        }
+        return IR_INVALID_ID;
     }
 
     /*
-     * Priority 3: Unique cross-file external function definition (via reconciled
-     * header declarations or unique external definition; never binds to another
-     * translation unit's `static` / IR_LINKAGE_INTERNAL function).
+     * Tier 3 (same-repo) & Tier 4 (include-visible cross-repo):
+     * Unique external function definition; never binds to another TU's `static`
+     * function, never guesses frontend-extracted `IR_LINKAGE_UNKNOWN` across TUs,
+     * and never crosses unrelated repository boundaries.
      */
-    EntityID ext_def = IR_INVALID_ID;
-    size_t ext_def_matches = 0;
+    EntityID same_repo_def = IR_INVALID_ID;
+    size_t same_repo_matches = 0;
+    EntityID cross_repo_def = IR_INVALID_ID;
+    size_t cross_repo_matches = 0;
     for (size_t bi = 0; bi < bucket->count; bi++) {
         const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
         if (cand == NULL || cand->type != IR_TYPE_FUNCTION_DEF) {
@@ -671,14 +847,41 @@ static EntityID resolve_callee_definition(
             cand->linkage == IR_LINKAGE_INVALID) {
             continue;
         }
+        if (cand->linkage == IR_LINKAGE_UNKNOWN && cand->provenance != IR_PROV_UNKNOWN) {
+            continue;
+        }
 
-        if (ext_def != cand->id) {
-            ext_def = cand->id;
-            ext_def_matches++;
+        int repo_tier = classify_repo_visibility(ir, repo_vis, caller_fn, cand);
+        if (repo_tier == 1) {
+            if (same_repo_def != cand->id) {
+                same_repo_def = cand->id;
+                same_repo_matches++;
+            }
+        } else if (repo_tier == 2) {
+            if (cross_repo_def != cand->id) {
+                cross_repo_def = cand->id;
+                cross_repo_matches++;
+            }
         }
     }
 
-    return ext_def_matches == 1 ? ext_def : IR_INVALID_ID;
+    if (same_repo_matches == 1) {
+        if (out_state != NULL) *out_state = RES_INTERNAL;
+        return same_repo_def;
+    }
+    if (same_repo_matches > 1) {
+        if (out_state != NULL) *out_state = RES_AMBIGUOUS;
+        return IR_INVALID_ID;
+    }
+    if (cross_repo_matches == 1) {
+        if (out_state != NULL) *out_state = RES_INTERNAL;
+        return cross_repo_def;
+    }
+    if (cross_repo_matches > 1) {
+        if (out_state != NULL) *out_state = RES_AMBIGUOUS;
+        return IR_INVALID_ID;
+    }
+    return IR_INVALID_ID;
 }
 
 int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
@@ -688,6 +891,12 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
 
     NameSymbolIndex fn_index = {0};
     if (name_index_build(&fn_index, ir, SYM_IDX_FUNC_DEF | SYM_IDX_FUNC_DECL) != 0) {
+        return -1;
+    }
+
+    RepoVisibilityMap repo_vis = {0};
+    if (repo_visibility_build(&repo_vis, ir) != 0) {
+        name_index_destroy(&fn_index);
         return -1;
     }
 
@@ -719,7 +928,11 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
             continue;
         }
 
-        EntityID callee_def_id = resolve_callee_definition(ir, tu_table, &fn_index, caller_fn, call_ent);
+        ResolutionState call_state = RES_EXTERNAL;
+        EntityID callee_def_id = resolve_callee_definition(
+            ir, tu_table, &repo_vis, &fn_index, caller_fn, call_ent, &call_state
+        );
+        call_ent->resolution_state = call_state;
         if (callee_def_id == IR_INVALID_ID) {
             continue;
         }
@@ -736,6 +949,7 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
                 .source_range = call_ent->source_range
             };
             if (ir_add_edge(ir, &edge) != 0) {
+                repo_visibility_destroy(&repo_vis);
                 name_index_destroy(&fn_index);
                 return -1;
             }
@@ -743,6 +957,7 @@ int ir_resolve_calls(IR* ir, const TUTable* tu_table) {
         }
     }
 
+    repo_visibility_destroy(&repo_vis);
     name_index_destroy(&fn_index);
     return edges_added;
 }
@@ -784,9 +999,14 @@ static EntityID find_enum_member_in_scope(const IR* ir, EntityID scope_id, const
 static EntityID resolve_reference_in_ir(
     const IR* ir,
     const TUTable* tu_table,
+    const RepoVisibilityMap* repo_vis,
     const NameSymbolIndex* sym_index,
-    const IREntity* ref_ent
+    const IREntity* ref_ent,
+    ResolutionState* out_state
 ) {
+    if (out_state != NULL) {
+        *out_state = RES_EXTERNAL;
+    }
     if (ir == NULL || ref_ent == NULL || ref_ent->name == NULL || ref_ent->name[0] == '\0') {
         return IR_INVALID_ID;
     }
@@ -834,11 +1054,13 @@ static EntityID resolve_reference_in_ir(
             if (best_local != IR_INVALID_ID) {
                 const IREntity* local_ent = ir_get_entity_const(ir, best_local);
                 EntityID resolved = resolve_definition(ir, local_ent);
+                if (out_state != NULL) *out_state = RES_INTERNAL;
                 return resolved != IR_INVALID_ID ? resolved : best_local;
             }
 
             EntityID enum_mem = find_enum_member_in_scope(ir, cur_id, ref_ent->name);
             if (enum_mem != IR_INVALID_ID) {
+                if (out_state != NULL) *out_state = RES_INTERNAL;
                 return enum_mem;
             }
         }
@@ -854,7 +1076,7 @@ static EntityID resolve_reference_in_ir(
 
     const IREntity* anchor = tu_owner != NULL ? tu_owner : ref_ent;
 
-    /* 2. File-scope / same-TU definitions & declarations */
+    /* Tier 1 & 2: File-scope / same-TU definitions & declarations */
     EntityID same_tu_decl = IR_INVALID_ID;
     for (size_t bi = 0; bi < bucket->count; bi++) {
         const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
@@ -864,6 +1086,7 @@ static EntityID resolve_reference_in_ir(
 
         if (cand->type == IR_TYPE_ENUM_MEMBER &&
             entities_share_tu(tu_table, anchor, cand)) {
+            if (out_state != NULL) *out_state = RES_INTERNAL;
             return cand->id;
         }
 
@@ -873,21 +1096,30 @@ static EntityID resolve_reference_in_ir(
             entities_share_tu(tu_table, anchor, cand)) {
             EntityID resolved = resolve_definition(ir, cand);
             if (resolved != IR_INVALID_ID) {
+                if (out_state != NULL) *out_state = RES_INTERNAL;
                 return resolved;
             }
             if (cand->type == IR_TYPE_GLOBAL_VARIABLE || cand->type == IR_TYPE_FUNCTION_DEF) {
+                if (out_state != NULL) *out_state = RES_INTERNAL;
                 return cand->id;
             }
             same_tu_decl = cand->id;
         }
     }
     if (same_tu_decl != IR_INVALID_ID) {
+        if (out_state != NULL) *out_state = RES_INTERNAL;
         return same_tu_decl;
     }
 
-    /* 3. Cross-file unique external global/function definition (respecting static linkage) */
-    EntityID ext_def = IR_INVALID_ID;
-    size_t ext_matches = 0;
+    /*
+     * Tier 3 (same-repo) & Tier 4 (include-visible cross-repo):
+     * Unique external global/function definition; respects static linkage, rejects
+     * frontend-extracted IR_LINKAGE_UNKNOWN across TUs, and enforces RepoID boundaries.
+     */
+    EntityID same_repo_def = IR_INVALID_ID;
+    size_t same_repo_matches = 0;
+    EntityID cross_repo_def = IR_INVALID_ID;
+    size_t cross_repo_matches = 0;
     for (size_t bi = 0; bi < bucket->count; bi++) {
         const IREntity* cand = ir_get_entity_const(ir, bucket->ids[bi]);
         if (cand == NULL ||
@@ -899,20 +1131,45 @@ static EntityID resolve_reference_in_ir(
             cand->linkage == IR_LINKAGE_INVALID) {
             continue;
         }
+        if (cand->linkage == IR_LINKAGE_UNKNOWN && cand->provenance != IR_PROV_UNKNOWN) {
+            continue;
+        }
         EntityID target = resolve_definition(ir, cand);
         if (target == IR_INVALID_ID) {
             target = cand->id;
         }
-        if (ext_def != target) {
-            ext_def = target;
-            ext_matches++;
+
+        int repo_tier = classify_repo_visibility(ir, repo_vis, anchor, cand);
+        if (repo_tier == 1) {
+            if (same_repo_def != target) {
+                same_repo_def = target;
+                same_repo_matches++;
+            }
+        } else if (repo_tier == 2) {
+            if (cross_repo_def != target) {
+                cross_repo_def = target;
+                cross_repo_matches++;
+            }
         }
     }
-    if (ext_matches == 1) {
-        return ext_def;
+    if (same_repo_matches == 1) {
+        if (out_state != NULL) *out_state = RES_INTERNAL;
+        return same_repo_def;
+    }
+    if (same_repo_matches > 1) {
+        if (out_state != NULL) *out_state = RES_AMBIGUOUS;
+        return IR_INVALID_ID;
+    }
+    if (cross_repo_matches == 1) {
+        if (out_state != NULL) *out_state = RES_INTERNAL;
+        return cross_repo_def;
+    }
+    if (cross_repo_matches > 1) {
+        if (out_state != NULL) *out_state = RES_AMBIGUOUS;
+        return IR_INVALID_ID;
     }
 
-    return same_tu_decl;
+    return IR_INVALID_ID;
 }
 
 int ir_resolve_references(IR* ir, const TUTable* tu_table) {
@@ -929,6 +1186,12 @@ int ir_resolve_references(IR* ir, const TUTable* tu_table) {
         return -1;
     }
 
+    RepoVisibilityMap repo_vis = {0};
+    if (repo_visibility_build(&repo_vis, ir) != 0) {
+        name_index_destroy(&sym_index);
+        return -1;
+    }
+
     size_t count = ir_entity_count(ir);
     int resolved_count = 0;
 
@@ -937,17 +1200,19 @@ int ir_resolve_references(IR* ir, const TUTable* tu_table) {
         if (ent == NULL || ent->type != IR_TYPE_REFERENCE_EXPR) {
             continue;
         }
-        EntityID target_id = resolve_reference_in_ir(ir, tu_table, &sym_index, ent);
+        ResolutionState ref_state = RES_EXTERNAL;
+        EntityID target_id = resolve_reference_in_ir(ir, tu_table, &repo_vis, &sym_index, ent, &ref_state);
         if (target_id != IR_INVALID_ID) {
             ent->definition_id = target_id;
             ent->resolution_state = RES_INTERNAL;
             resolved_count++;
         } else {
             ent->definition_id = IR_INVALID_ID;
-            ent->resolution_state = RES_EXTERNAL;
+            ent->resolution_state = ref_state;
         }
     }
 
+    repo_visibility_destroy(&repo_vis);
     name_index_destroy(&sym_index);
     return resolved_count;
 }

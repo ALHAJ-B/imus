@@ -23,8 +23,9 @@
 struct IR {
     /* File registry */
     char** file_paths;          /* Array of owned, heap-allocated file path strings */
+    RepoID* file_repo_ids;      /* Parallel array mapping FileID -> owning RepoID (default 1) */
     size_t file_count;          /* Number of registered files */
-    size_t file_capacity;       /* Capacity of file_paths array */
+    size_t file_capacity;       /* Capacity of file_paths/file_repo_ids arrays */
 
     /* Entity storage */
     IREntity* entities;         /* Contiguous array of all entities in the IR */
@@ -166,6 +167,8 @@ void ir_destroy(IR* ir) {
         free(ir->file_paths);
         ir->file_paths = NULL;
     }
+    free(ir->file_repo_ids);
+    ir->file_repo_ids = NULL;
 
     /* Clean up all entities */
     if (ir->entities != NULL) {
@@ -219,7 +222,7 @@ FileID ir_register_file(IR* ir, const char* path) {
         }
     }
 
-    /* Grow file_paths array if needed */
+    /* Grow file_paths and file_repo_ids arrays if needed */
     if (ir->file_count == ir->file_capacity) {
         size_t new_cap = (ir->file_capacity == 0)
             ? IR_INITIAL_FILE_CAPACITY
@@ -229,8 +232,13 @@ FileID ir_register_file(IR* ir, const char* path) {
         if (new_paths == NULL) {
             return IR_INVALID_FILE_ID;
         }
-
         ir->file_paths = new_paths;
+
+        RepoID* new_repos = (RepoID*)realloc(ir->file_repo_ids, new_cap * sizeof(RepoID));
+        if (new_repos == NULL) {
+            return IR_INVALID_FILE_ID;
+        }
+        ir->file_repo_ids = new_repos;
         ir->file_capacity = new_cap;
     }
 
@@ -241,9 +249,26 @@ FileID ir_register_file(IR* ir, const char* path) {
     }
 
     ir->file_paths[ir->file_count] = path_copy;
+    ir->file_repo_ids[ir->file_count] = IR_DEFAULT_REPO_ID;
     ir->file_count++;
 
     return (FileID)ir->file_count; /* Return 1-based FileID */
+}
+
+int ir_set_file_repo_id(IR* ir, FileID file_id, RepoID repo_id) {
+    if (ir == NULL || file_id == IR_INVALID_FILE_ID || file_id > ir->file_count ||
+        repo_id == IR_INVALID_REPO_ID) {
+        return -1;
+    }
+    ir->file_repo_ids[file_id - 1] = repo_id;
+    return 0;
+}
+
+RepoID ir_get_file_repo_id(const IR* ir, FileID file_id) {
+    if (ir == NULL || file_id == IR_INVALID_FILE_ID || file_id > ir->file_count) {
+        return IR_INVALID_REPO_ID;
+    }
+    return ir->file_repo_ids[file_id - 1];
 }
 
 const char* ir_get_file_path(const IR* ir, FileID file_id) {

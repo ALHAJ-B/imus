@@ -687,6 +687,7 @@ static EntityID clang_find_type_entity(
         return IR_INVALID_ID;
     }
 
+    RepoID target_repo = ir_get_file_repo_id(ctx->ir, target_file_id);
     EntityID result = IR_INVALID_ID;
     EntityID unique_match = IR_INVALID_ID;
     size_t matches = 0;
@@ -702,6 +703,11 @@ static EntityID clang_find_type_entity(
             entity->source_range.start_byte == (uint64_t)start_offset) {
             result = id;
             break;
+        }
+        RepoID cand_repo = ir_get_file_repo_id(ctx->ir, entity->source_range.file_id);
+        if (target_repo != IR_INVALID_REPO_ID && cand_repo != IR_INVALID_REPO_ID &&
+            target_repo != cand_repo) {
+            continue;
         }
         unique_match = id;
         matches++;

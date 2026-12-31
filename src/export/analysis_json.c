@@ -853,13 +853,53 @@ static int export_func_decl_index_insert(ExportFuncDeclIndex* idx, const char* n
     return 0;
 }
 
+static bool export_entities_share_tu(
+    const TUTable* tus,
+    const IREntity* a,
+    const IREntity* b
+) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->source_range.file_id != IR_INVALID_FILE_ID &&
+        a->source_range.file_id == b->source_range.file_id) {
+        return true;
+    }
+    if (tus == NULL) {
+        return false;
+    }
+    size_t count_a = 0;
+    size_t count_b = 0;
+    const TranslationUnitID* tus_a = tu_table_get_entity_units(tus, a->id, &count_a);
+    const TranslationUnitID* tus_b = tu_table_get_entity_units(tus, b->id, &count_b);
+    if (count_a == 0 || count_b == 0 || tus_a == NULL || tus_b == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < count_a; i++) {
+        if (tus_a[i] == TU_INVALID_ID) continue;
+        for (size_t j = 0; j < count_b; j++) {
+            if (tus_a[i] == tus_b[j]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * Tier-2 scoped unresolved-call prototype lookup:
+ * Only links an UNRESOLVED_CALL to a FUNCTION_DECL in the caller's own file or
+ * Translation Unit (included header). Never guesses across unrelated files/repos.
+ */
 static EntityID find_matching_unresolved_decl_indexed(
     const IR* ir,
+    const TUTable* tus,
     const ExportFuncDeclIndex* decl_idx,
-    FileID caller_file_id,
+    const IREntity* caller,
     const char* callee_name
 ) {
-    if (decl_idx == NULL || decl_idx->cap == 0 || callee_name == NULL || callee_name[0] == '\0') {
+    if (decl_idx == NULL || decl_idx->cap == 0 || caller == NULL ||
+        callee_name == NULL || callee_name[0] == '\0') {
         return IR_INVALID_ID;
     }
     uint64_t h = export_fnv1a(callee_name);
@@ -878,26 +918,30 @@ static EntityID find_matching_unresolved_decl_indexed(
         return IR_INVALID_ID;
     }
 
+    FileID caller_file_id = caller->source_range.file_id;
     EntityID same_file_match = IR_INVALID_ID;
-    EntityID ext_match = IR_INVALID_ID;
-    size_t ext_matches = 0;
+    EntityID same_tu_match = IR_INVALID_ID;
+    size_t same_tu_matches = 0;
 
     for (size_t bi = 0; bi < bucket->count; bi++) {
         const IREntity* e = ir_get_entity_const(ir, bucket->ids[bi]);
         if (e == NULL) continue;
-        if (e->source_range.file_id == caller_file_id) {
+        if (caller_file_id != IR_INVALID_FILE_ID &&
+            e->source_range.file_id == caller_file_id) {
             same_file_match = e->id;
             break;
         }
-        if (e->linkage != IR_LINKAGE_INTERNAL) {
-            ext_match = e->id;
-            ext_matches++;
+        if (export_entities_share_tu(tus, caller, e)) {
+            if (same_tu_match != e->id) {
+                same_tu_match = e->id;
+                same_tu_matches++;
+            }
         }
     }
     if (same_file_match != IR_INVALID_ID) {
         return same_file_match;
     }
-    return ext_matches == 1 ? ext_match : IR_INVALID_ID;
+    return same_tu_matches == 1 ? same_tu_match : IR_INVALID_ID;
 }
 
 typedef struct {
@@ -1352,6 +1396,8 @@ int analysis_write_project_index_json(
             res_status = "SELF_DEFINED";
         } else if (e->definition_id != IR_INVALID_ID) {
             res_status = "RESOLVED";
+        } else if (e->resolution_state == RES_AMBIGUOUS) {
+            res_status = "AMBIGUOUS";
         } else if (e->type == IR_TYPE_FUNCTION_DECL ||
                    (e->type == IR_TYPE_GLOBAL_VARIABLE && e->storage_class == IR_STORAGE_EXTERN)) {
             res_status = "UNRESOLVED";
@@ -1482,10 +1528,13 @@ int analysis_write_project_index_json(
                     }
                 } else {
                     EntityID decl_target = find_matching_unresolved_decl_indexed(
-                        ir, &func_decl_idx, caller->source_range.file_id, e->name
+                        ir, tus, &func_decl_idx, caller, e->name
                     );
+                    const char* unres_certainty = (e->resolution_state == RES_AMBIGUOUS)
+                        ? "AMBIGUOUS"
+                        : "UNRESOLVED";
                     if (symbol_edge_list_add(
-                            &sym_edges, caller_id, decl_target, e->name, "UNRESOLVED_CALL", "UNRESOLVED", e->source_range, false) != 0) {
+                            &sym_edges, caller_id, decl_target, e->name, "UNRESOLVED_CALL", unres_certainty, e->source_range, false) != 0) {
                         export_func_decl_index_destroy(&func_decl_idx);
                         free(sym_edges.items);
                         free(file_edges.items);

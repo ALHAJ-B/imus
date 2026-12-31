@@ -8,10 +8,13 @@
 typedef uint64_t EntityID;
 typedef uint32_t FileID;
 typedef uint64_t EdgeID;
+typedef uint32_t RepoID;
 
 #define IR_INVALID_ID       ((EntityID)0)
 #define IR_INVALID_FILE_ID  ((FileID)0)
 #define IR_INVALID_EDGE_ID  ((EdgeID)0)
+#define IR_INVALID_REPO_ID  ((RepoID)0)
+#define IR_DEFAULT_REPO_ID  ((RepoID)1)
 
 typedef struct ExtensionSet ExtensionSet;
 
@@ -51,7 +54,8 @@ typedef enum {
 typedef enum {
     RES_UNCHECKED = 0,          /* Not yet checked by reconciliation / reference resolution */
     RES_INTERNAL,               /* Resolved to an internal IR entity definition/declaration */
-    RES_EXTERNAL                /* Checked: no internal provider found (confirmed external/unresolved) */
+    RES_EXTERNAL,               /* Checked: no eligible in-scope provider found (confirmed external/unresolved) */
+    RES_AMBIGUOUS               /* Checked: multiple competing in-scope providers matched (no arbitrary target) */
 } ResolutionState;
 
 typedef enum {        

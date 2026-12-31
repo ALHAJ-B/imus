@@ -290,13 +290,37 @@ static bool cli_has_h_extension(const char *name) {
   return len > 2 && strcmp(name + len - 2, ".h") == 0;
 }
 
+static bool cli_dir_has_git_marker(const char *dir_path) {
+  char git_path[PATH_MAX];
+  int n = snprintf(git_path, sizeof(git_path), "%s/.git", dir_path);
+  if (n < 0 || (size_t)n >= sizeof(git_path)) {
+    return false;
+  }
+  struct stat st;
+  return lstat(git_path, &st) == 0;
+}
+
 static void cli_collect_include_dirs_ex(
   const char *dir_path,
   int depth,
+  bool root_is_git_repo,
   const char *const *excl_dirs,
   size_t excl_count,
-  CliStrList *out_args
+  CliStrList *out_args,
+  size_t *nested_repo_count
 ) {
+  /*
+   * When analyzing a multi-repo parent workspace (root has no .git), never auto-pool
+   * nested repositories' include directories into shared global clang_args. Otherwise
+   * sibling repos cross-contaminate each other's #include search paths.
+   */
+  if (!root_is_git_repo && depth > 0 && cli_dir_has_git_marker(dir_path)) {
+    if (nested_repo_count != NULL) {
+      (*nested_repo_count)++;
+    }
+    return;
+  }
+
   DIR *d = opendir(dir_path);
   if (d == NULL) return;
 
@@ -348,7 +372,15 @@ static void cli_collect_include_dirs_ex(
   }
 
   for (size_t i = 0; i < subdirs.count; i++) {
-    cli_collect_include_dirs_ex(subdirs.items[i], depth + 1, excl_dirs, excl_count, out_args);
+    cli_collect_include_dirs_ex(
+      subdirs.items[i],
+      depth + 1,
+      root_is_git_repo,
+      excl_dirs,
+      excl_count,
+      out_args,
+      nested_repo_count
+    );
   }
   cli_strlist_free(&subdirs);
 }
@@ -359,7 +391,25 @@ static void cli_collect_include_dirs(
   size_t excl_count,
   CliStrList *out_args
 ) {
-  cli_collect_include_dirs_ex(dir_path, 0, excl_dirs, excl_count, out_args);
+  bool root_is_git_repo = cli_dir_has_git_marker(dir_path);
+  size_t nested_repo_count = 0;
+  cli_collect_include_dirs_ex(
+    dir_path,
+    0,
+    root_is_git_repo,
+    excl_dirs,
+    excl_count,
+    out_args,
+    &nested_repo_count
+  );
+  if (!root_is_git_repo && nested_repo_count > 1) {
+    fprintf(
+      stderr,
+      "Note: detected %zu nested git repositories under '%s'; isolating auto-discovered include paths and symbol resolution per repository.\n",
+      nested_repo_count,
+      dir_path
+    );
+  }
 }
 
 /* Minimal JSON string reader for compile_commands.json extraction */
